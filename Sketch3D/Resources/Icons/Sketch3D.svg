@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>3D Sketch</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 42 L30 30 L56 38 L34 50 Z" stroke="#8a929b" stroke-width="2.5" fill="#c9cfd6" fill-opacity="0.35"/>
+    <path d="M8 42 L30 30 M56 38 L34 50" stroke="#6f7780" stroke-width="1.4"/>
+    <path d="M22 40 L34 34 L42 30 L44 18" stroke="#f2f4f7" stroke-width="3.2"/>
+    <circle cx="22" cy="40" r="3.2" fill="#3fb6f0" stroke="#3fb6f0"/>
+    <circle cx="34" cy="34" r="3.2" fill="#3fb6f0" stroke="#3fb6f0"/>
+    <circle cx="44" cy="18" r="3.4" fill="#ffc44d" stroke="#ffc44d"/>
+    <path d="M32 44 L32 30" stroke="#e05252" stroke-width="1.8"/>
+    <path d="M32 44 L46 44" stroke="#4bbf5c" stroke-width="1.8"/>
+    <path d="M32 44 L32 56" stroke="#4f7fe0" stroke-width="1.8"/>
+  </g>
+</svg>

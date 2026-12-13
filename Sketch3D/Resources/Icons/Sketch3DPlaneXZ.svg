@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Global XZ plane</title>
+  <g fill="none" stroke="#e09ee0" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16 54 L16 20 L48 8 L48 42 Z" stroke-width="3" fill="#e09ee0" fill-opacity="0.16"/>
+    <path d="M16 29 L48 17 M16 38 L48 26 M16 47 L48 35 M24 51 L24 17 M32 48 L32 14 M40 45 L40 11" stroke-width="1.6" stroke-opacity="0.8"/>
+    <circle cx="32" cy="31" r="2.6" fill="#e09ee0" stroke="none"/>
+  </g>
+</svg>

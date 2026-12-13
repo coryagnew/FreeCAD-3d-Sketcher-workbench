@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+
+  <name>Sketch3D</name>
+  <description>Adds a 3D sketch workbench: draw points, segments, arcs and circles in space and constrain them in three dimensions, against a visible sketch plane with its own origin, while the 3D view and its navigation cube stay usable.</description>
+  <version>0.16.0</version>
+  <date>2026-12-10</date>
+
+  <maintainer email="no-one@freecad.org">No current maintainer</maintainer>
+
+  <license file="LICENSE-Code">MIT</license>
+
+  <icon>Resources/Icons/Sketch3D.svg</icon>
+
+  <tag>sketcher</tag>
+  <tag>3d</tag>
+  <tag>constraints</tag>
+
+  <content>
+    <workbench>
+      <classname>Sketch3DWorkbench</classname>
+      <subdirectory>./</subdirectory>
+      <icon>Resources/Icons/Sketch3D.svg</icon>
+    </workbench>
+  </content>
+
+</package>

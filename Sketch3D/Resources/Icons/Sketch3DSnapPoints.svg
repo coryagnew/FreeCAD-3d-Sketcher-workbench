@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Snap to existing points</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- two points of the sketch, joined by a segment -->
+    <path d="M16 44 L46 20" stroke="#d97819" stroke-width="3.4"/>
+    <circle cx="16" cy="44" r="5.4" fill="#d97819" stroke="none"/>
+    <!-- the point being snapped to; the marker is larger here, with no plane around it to carry the weight -->
+    <circle cx="46" cy="20" r="10" stroke="#c26a12" stroke-width="3"/>
+    <circle cx="46" cy="20" r="4.2" fill="#ffc44d" stroke="#c26a12" stroke-width="1.1"/>
+  </g>
+</svg>

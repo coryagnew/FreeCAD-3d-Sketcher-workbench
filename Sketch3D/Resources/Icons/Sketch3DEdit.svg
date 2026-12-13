@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Edit 3D Sketch</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 40 L26 28 L50 35 L30 47 Z" stroke="#8a929b" stroke-width="2.5" fill="#c9cfd6" fill-opacity="0.35"/>
+    <path d="M16 38 L28 32 L38 29 L44 20" stroke="#f2f4f7" stroke-width="3"/>
+    <circle cx="16" cy="38" r="3" fill="#3fb6f0" stroke="#3fb6f0"/>
+    <circle cx="28" cy="32" r="3" fill="#3fb6f0" stroke="#3fb6f0"/>
+    <circle cx="44" cy="20" r="3.4" fill="#ffc44d" stroke="#ffc44d"/>
+    <path d="M40 56 L56 40 L60 44 L44 60 L38 61 Z" stroke="#e0e4ea" stroke-width="2" fill="#ffc44d" fill-opacity="0.5"/>
+  </g>
+</svg>
