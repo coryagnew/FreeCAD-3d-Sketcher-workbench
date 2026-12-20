@@ -29,6 +29,11 @@ segment constraints, which use segment indices)::
                                   # p and q are mirror images across the line
                                   # through segment s: their midpoint is on the
                                   # line and their chord is square to it
+    {"type": "SymmetricAxis", "refs": [p, q], "axis": "X"}
+                                  # p and q are mirror images across the global
+                                  # X, Y or Z axis through the sketch plane
+                                  # origin: their midpoint is on the axis and
+                                  # their chord is square to it
     {"type": "Parallel",      "refs": [s, t]}
     {"type": "Collinear",     "refs": [s, t]}
                                   # two segments lie on one endless line: they
@@ -57,13 +62,24 @@ segment constraints, which use segment indices)::
                                   # trims the arms away from it, and the row
                                   # still measures the angle the legs make
                                   # there rather than its supplement
-    {"type": "EqualLength",   "refs": [s, t]}
-    {"type": "EqualRadius",   "refs": [e, f], "kinds": ["Arc", "Circle"]}
-                                  # two arcs, circles, or one of each with the
-                                  # same radius; their diameters follow because
+    {"type": "EqualLength",   "refs": [s, t, ...],
+                               "kinds": ["Segment", "Arc", ...]}
+                                  # two or more segments, arcs or circles have
+                                  # the same length: each one after the first is
+                                  # held to the first one's length.  A segment's
+                                  # length is its straight length, an arc's is
+                                  # the length along its curve, and a circle's
+                                  # is its circumference.  ``kinds`` says which
+                                  # list each is in and defaults to all segments
+    {"type": "EqualRadius",   "refs": [e, f, ...],
+                               "kinds": ["Arc", "Circle", ...]}
+                                  # two or more arcs, circles, or a mix of
+                                  # them have the same radius; each one after
+                                  # the first is held to the first one's
+                                  # radius, and their diameters follow because
                                   # a diameter is twice the radius.  ``kinds``
                                   # says which list each is in and defaults to
-                                  # two arcs
+                                  # all arcs
     {"type": "Radius",        "refs": [e], "kinds": ["Arc"], "value": 12.5}
                                   # the size of one arc or one circle: an arc's
                                   # radius is the circle through its three
@@ -218,6 +234,7 @@ TYPES = (
     "AlignZ",
     "Symmetric",
     "SymmetricLine",
+    "SymmetricAxis",
     "Parallel",
     "Collinear",
     "Perpendicular",
@@ -245,6 +262,7 @@ TYPES = (
     "AngleAxis",
     "NormalAngleAxis",
     "NormalAngleElement",
+    "ClockAngle",
 )
 
 #: Global planes a distance constraint can reference: name -> coordinate axis the
@@ -403,11 +421,11 @@ def _corner_directions(pts, segs, first, second):
 def _named_corner(pts, constraint):
     """The point an Angle row is measured at, or ``None``.
 
-    A fillet that keeps its corner trims both arms back to the arc, so the two
-    segments no longer share the corner point.  The row stores that point in
-    ``corner``, so the angle is still read at the corner instead of between the
-    stored directions of the trimmed arms - the supplement of the angle the
-    corner has, which a solve would report as a conflict.
+    A fillet or chamfer that keeps its corner trims both arms away from it, so
+    the two segments no longer share the corner point.  The row stores that
+    point in ``corner``, so the angle is still read at the corner instead of
+    between the stored directions of the trimmed arms - the supplement of the
+    angle the corner has, which a solve would report as a conflict.
     """
     try:
         corner = int(constraint.get("corner"))
@@ -562,7 +580,41 @@ def _arc_centre(pts, triple):
     return first + offset
 
 
-def _tangent_direction(pts, points, kind, corner):
+def _arc_frame(pts, triple, cache=None):
+    """Centre and unit plane normal of an arc, cached for one evaluation.
+
+    A tangent chain measures the same arc from both of its ends, and the
+    orientation row reads its plane too.  Finding the centre once for each
+    throwaway finite-difference state removes that repeated work.
+    """
+    try:
+        key = tuple(int(index) for index in triple)
+    except (TypeError, ValueError):
+        key = None
+    if cache is not None and key is not None and key in cache:
+        return cache[key]
+    try:
+        centre = _arc_centre(pts, triple)
+        if centre is None:
+            result = None
+        else:
+            first = pts[int(triple[0])]
+            middle = pts[int(triple[1])]
+            last = pts[int(triple[2])]
+            plane = _cross(middle - first, last - first)
+            length = _length3(plane)
+            if length < 1e-12:
+                result = None
+            else:
+                result = (centre, plane / length)
+    except (IndexError, TypeError, ValueError):
+        result = None
+    if cache is not None and key is not None:
+        cache[key] = result
+    return result
+
+
+def _tangent_direction(pts, points, kind, corner, cache=None):
     """The direction an element runs in at *corner*, or ``None``.
 
     A segment runs along itself.  An arc runs across its radius there, inside
@@ -571,21 +623,14 @@ def _tangent_direction(pts, points, kind, corner):
     """
     try:
         if kind == "Arc":
-            centre = _arc_centre(pts, points)
-            if centre is None:
+            frame = _arc_frame(pts, points, cache)
+            if frame is None:
                 return None
+            centre, plane = frame
             radius = pts[corner] - centre
             if _length3(radius) < 1e-12:
                 return None
-            first, middle, last = (
-                pts[points[0]],
-                pts[points[1]],
-                pts[points[2]],
-            )
-            plane = _cross(middle - first, last - first)
-            if _length3(plane) < 1e-12:
-                return None
-            return _cross(_unit(plane), radius)
+            return _cross(plane, radius)
         other = [index for index in points if index != corner]
         if len(other) != 1:
             return None
@@ -595,6 +640,120 @@ def _tangent_direction(pts, points, kind, corner):
         return direction
     except (IndexError, TypeError, ValueError):
         return None
+
+
+def _rotation_vector(direction, target):
+    """Rotation vector taking unit *direction* to unit *target*.
+
+    Zero when they agree; its length is the angle between them and its axis is
+    their cross product.  At the opposite direction the axis is chosen square
+    to the direction, so the row still has a slope there.
+    """
+    direction = _unit(direction)
+    target = _unit(target)
+    if _length3(direction) < 1e-9 or _length3(target) < 1e-9:
+        return np.zeros(3)
+    cross = _cross(direction, target)
+    sine = _length3(cross)
+    cosine = max(-1.0, min(1.0, _dot3(direction, target)))
+    if sine > 1e-9:
+        angle = math.atan2(sine, cosine)
+        return cross * (angle / sine)
+    if cosine >= 0.0:
+        return np.zeros(3)
+    helper = np.array([1.0, 0.0, 0.0])
+    if abs(float(np.dot(direction, helper))) > 0.9:
+        helper = np.array([0.0, 1.0, 0.0])
+    axis = _unit(_cross(direction, helper))
+    return axis * math.pi
+
+
+def _clock_target(pts, segs, arcs, circles, constraint):
+    """Unit direction a ClockAngle row holds its radial segment along.
+
+    A path row names the path piece and which end of it the radial line sits
+    at; the target is measured in the canonical 12 o'clock frame of that
+    piece's travel direction.  A flat-spiral row carries its own plane normal
+    and 12 o'clock reference.  ``None`` means the row cannot be measured
+    (a missing piece, a collapsed arc or circle or segment, or a bad plane).
+    """
+    try:
+        angle = math.radians(float(constraint.get("value", 0.0)))
+    except (TypeError, ValueError):
+        return None
+    if "normal" in constraint and "reference" in constraint:
+        try:
+            normal = _unit(np.array(constraint["normal"], dtype=float))
+            reference = np.array(constraint["reference"], dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if _length3(normal) < 1e-9:
+            return None
+        reference = reference - _dot3(reference, normal) * normal
+        reference = _unit(reference)
+        if _length3(reference) < 1e-9:
+            return None
+        right = _cross(normal, reference)
+        return math.cos(angle) * reference + math.sin(angle) * right
+    kind = str(constraint.get("path_kind") or "")
+    try:
+        ref = int(constraint.get("path_ref", -1))
+        end = int(constraint.get("path_end", 0))
+        sign = -1.0 if int(constraint.get("path_sign", 1)) < 0 else 1.0
+    except (TypeError, ValueError):
+        return None
+    tangent = None
+    if kind == "Segment":
+        if not 0 <= ref < len(segs):
+            return None
+        start, last = segs[ref]
+        try:
+            tangent = pts[last] - pts[start]
+        except (IndexError, TypeError):
+            return None
+    elif kind == "Arc":
+        if not 0 <= ref < len(arcs):
+            return None
+        triple = arcs[ref]
+        try:
+            corner = triple[0] if end == 0 else triple[2]
+        except (IndexError, TypeError):
+            return None
+        tangent = _tangent_direction(pts, triple, "Arc", corner)
+        if tangent is None:
+            return None
+    elif kind == "Circle":
+        if not 0 <= ref < len(circles):
+            return None
+        try:
+            centre, rim, facing = circles[ref]
+            centre_position = pts[int(centre)]
+            rim_position = pts[int(rim)]
+            normal = _unit(np.array(facing, dtype=float))
+        except (IndexError, TypeError, ValueError):
+            return None
+        if _length3(normal) < 1e-9:
+            return None
+        offset = rim_position - centre_position
+        across = offset - _dot3(offset, normal) * normal
+        if _length3(across) < 1e-12:
+            return None
+        tangent = _cross(normal, across)
+    else:
+        return None
+    tangent = _unit(tangent)
+    if _length3(tangent) < 1e-9:
+        return None
+    tangent = tangent * sign
+    up = np.array([0.0, 0.0, 1.0])
+    if abs(float(np.dot(tangent, up))) > 0.9:
+        up = np.array([0.0, 1.0, 0.0])
+    normal = up - float(np.dot(up, tangent)) * tangent
+    normal = _unit(normal)
+    if _length3(normal) < 1e-9:
+        return None
+    right = _cross(tangent, normal)
+    return math.cos(angle) * normal + math.sin(angle) * right
 
 
 def _tangent_references(constraint):
@@ -779,6 +938,38 @@ def tangent_mode(points, arcs, circles, constraint):
     return "Internal" if inside < outside else "External"
 
 
+def tangent_sense(points, segments, arcs, constraints, constraint):
+    """The side a joint Tangent keeps, as ``1`` or ``-1``, or ``None``.
+
+    Two elements tangent at a joint share one tangent line, but an arc can
+    meet its neighbour on either side of that line: its middle point can cross
+    its chord and turn the arc inside out while still touching the neighbour.
+    The sense records whether their tangent directions point the same way
+    (``1``) or opposite ways (``-1``), so a later solve keeps the branch the
+    row was drawn on instead of flipping the arc.  Pairs with a circle have a
+    stored mode instead, and two segments already meet head to tail.
+    """
+    try:
+        flat = [int(value) for value in segments or ()]
+        pts = all_points([[float(c) for c in point] for point in points])
+        segs = segments_of(flat)
+        arc_rows = [tuple(int(index) for index in triple) for triple in arcs or ()]
+        pair = _tangent_pair(segs, arc_rows, constraints, constraint)
+    except (IndexError, TypeError, ValueError):
+        return None
+    if pair is None or _tangent_remote_pair(constraint) is not None:
+        return None
+    first, second, corner_a, corner_b, kinds = pair
+    if kinds[0] == "Segment" and kinds[1] == "Segment":
+        return None
+    direction_a = _tangent_direction(pts, first, kinds[0], corner_a)
+    direction_b = _tangent_direction(pts, second, kinds[1], corner_b)
+    if direction_a is None or direction_b is None:
+        return None
+    dot = float(np.dot(_unit(direction_a), _unit(direction_b)))
+    return 1 if dot >= 0.0 else -1
+
+
 def tangent_has_no_direction(points, segments, arcs, constraint, constraints=()):
     """Whether a Tangent has a joint but no direction to measure there.
 
@@ -822,17 +1013,61 @@ def _size_element(constraint):
         return None
 
 
-def _radius_pair(constraint):
-    """The two ``(kind, index)`` elements an EqualRadius names, or ``None``.
+def _equal_length_elements(constraint):
+    """The ``(kind, index)`` elements an EqualLength names, or ``None``.
 
-    ``refs`` are two element indices and ``kinds`` says which list each is in,
-    an arc or a circle.  A row without kinds is two arcs, the way a Radius
-    without kinds is an arc.
+    ``refs`` are two or more element indices and ``kinds`` says which list each
+    is in: a segment, an arc or a circle.  A row without kinds is all segments,
+    as every EqualLength row was before lines and arcs could be mixed.  A
+    malformed row, or one with fewer than two elements, gives ``None`` so the
+    solver skips it.
     """
-    return element_pair(constraint, "Arc")
+    refs = list(constraint.get("refs") or [])
+    kinds = list(constraint.get("kinds") or ())
+    if len(refs) < 2:
+        return None
+    if len(kinds) != len(refs):
+        kinds = ["Segment"] * len(refs)
+    elements = []
+    for kind, ref in zip(kinds, refs):
+        kind = str(kind)
+        if kind not in ("Segment", "Arc", "Circle"):
+            return None
+        try:
+            elements.append((kind, int(ref)))
+        except (TypeError, ValueError):
+            return None
+    return tuple(elements)
 
 
-def _radius_of_element(pts, arcs, circles, element):
+def _radius_elements(constraint):
+    """The ``(kind, index)`` elements an EqualRadius names, or ``None``.
+
+    ``refs`` are two or more element indices and ``kinds`` says which list each
+    is in, an arc or a circle.  A row without kinds is all arcs, the way a
+    Radius without kinds is an arc.  A malformed row, or one with fewer than
+    two elements, gives ``None`` so the solver skips it rather than aiming at
+    the wrong list.
+    """
+    refs = list(constraint.get("refs") or [])
+    kinds = list(constraint.get("kinds") or ())
+    if len(refs) < 2:
+        return None
+    if len(kinds) != len(refs):
+        kinds = ["Arc"] * len(refs)
+    elements = []
+    for kind, ref in zip(kinds, refs):
+        kind = str(kind)
+        if kind not in ("Arc", "Circle"):
+            return None
+        try:
+            elements.append((kind, int(ref)))
+        except (TypeError, ValueError):
+            return None
+    return tuple(elements)
+
+
+def _radius_of_element(pts, arcs, circles, element, cache=None):
     """``(radius, resolvable)`` for one arc or circle element.
 
     *resolvable* is false when the element it names is gone: a dangling row is
@@ -842,7 +1077,7 @@ def _radius_of_element(pts, arcs, circles, element):
     if kind == "Arc":
         if not 0 <= number < len(arcs):
             return None, False
-        return _arc_radius(pts, arcs[number]), True
+        return _arc_radius(pts, arcs[number], cache), True
     if kind == "Circle":
         if not 0 <= number < len(circles):
             return None, False
@@ -850,21 +1085,72 @@ def _radius_of_element(pts, arcs, circles, element):
     return None, False
 
 
-def _arc_radius(pts, triple):
+def _arc_radius(pts, triple, cache=None):
     """The radius of the circle through an arc's three points, or ``None``.
 
     ``None`` means the three points are in a line: the arc has collapsed to a
     straight edge and has no radius to hold.  The centre comes from the helper
     Tangency uses too, so the two constraints agree on when an arc can be
-    measured.
+    measured.  When *cache* is given, a frame already found for this
+    evaluation is reused instead of solving for the centre again.
     """
     try:
-        centre = _arc_centre(pts, triple)
+        if cache is None:
+            centre = _arc_centre(pts, triple)
+        else:
+            frame = _arc_frame(pts, triple, cache)
+            centre = None if frame is None else frame[0]
         if centre is None:
             return None
         return _length3(pts[triple[0]] - centre)
     except (IndexError, TypeError):
         return None
+
+
+def _arc_length(pts, triple):
+    """Length along the arc through three points, or ``None`` in one line.
+
+    The arc runs from its first point to its last through its middle point,
+    the same way it is drawn: the sweep is the turn about the circle's centre
+    that passes the middle point.  The length is the radius times that sweep in
+    radians, so it matches the curve of the drawn edge.  ``None`` covers a
+    flat arc and one with no radius, which have no curved length to compare.
+    """
+    try:
+        first = pts[int(triple[0])]
+        middle = pts[int(triple[1])]
+        last = pts[int(triple[2])]
+    except (IndexError, TypeError, ValueError):
+        return None
+    centre = _arc_centre(pts, triple)
+    if centre is None:
+        return None
+    radius = _length3(first - centre)
+    if radius <= 1e-12:
+        return None
+    plane = _cross(middle - first, last - first)
+    area = _length3(plane)
+    if area <= 1e-12:
+        return None
+    normal = plane / area
+    start = (first - centre) / radius
+    across = _unit(_cross(normal, start))
+    if _length3(across) < 1e-12:
+        return None
+
+    def turn(point):
+        offset = point - centre
+        return math.atan2(_dot3(offset, across), _dot3(offset, start))
+
+    sweep = math.remainder(turn(last), 2.0 * math.pi)
+    middle_at = math.remainder(turn(middle), 2.0 * math.pi)
+    # Take the way round the circle that passes the middle point.
+    if sweep > 0.0:
+        if not 0.0 < middle_at < sweep:
+            sweep -= 2.0 * math.pi
+    elif not sweep < middle_at < 0.0:
+        sweep += 2.0 * math.pi
+    return radius * abs(sweep)
 
 
 def _circle_shape(pts, circle):
@@ -1035,11 +1321,13 @@ def _plane_normal(pts, arcs, circles, element):
 
 
 def _normal_axis_rows(pts, arcs, circles, constraint):
-    """Residual of a plane normal held at an angle to a global axis."""
+    """Residual of a plane normal held at an angle to a global axis.
+
+    A circle's normal lives in its stored facing, which a rigid group leaves
+    free for the solve; an arc's normal comes from its three points.
+    """
     element = _normal_element(constraint)
-    if element is None or element[0] != "Arc":
-        # A circle's normal is a rigid turn of the whole circle, done by the
-        # document before the solve; only an arc's normal lives in its points.
+    if element is None:
         return []
     facing = _plane_normal(pts, arcs, circles, element)
     unit = axis_unit(axis_index(constraint))
@@ -1101,7 +1389,18 @@ def arc_radius(points, triple):
     return _arc_radius(pts, tuple(int(index) for index in triple))
 
 
-def _size_radius(pts, arcs, circles, constraint):
+def arc_length(points, triple):
+    """The length along the arc through three points, or ``None`` in a line.
+
+    ``None`` means the arc has collapsed to a straight edge and has no curved
+    length to hold.  Core asks this when the panel sets a line equal to an arc
+    or a circle, so the panel and the solve read the same measurement.
+    """
+    pts = all_points([[float(c) for c in point] for point in points])
+    return _arc_length(pts, tuple(int(index) for index in triple))
+
+
+def _size_radius(pts, arcs, circles, constraint, cache=None):
     """``(radius, resolvable)`` for the element a Radius or Diameter names.
 
     *resolvable* is false when the element it names is gone: a dangling row is
@@ -1110,17 +1409,17 @@ def _size_radius(pts, arcs, circles, constraint):
     element = _size_element(constraint)
     if element is None:
         return None, False
-    return _radius_of_element(pts, arcs, circles, element)
+    return _radius_of_element(pts, arcs, circles, element, cache)
 
 
-def _size_value(pts, arcs, circles, constraint):
+def _size_value(pts, arcs, circles, constraint, cache=None):
     """The size a Radius or Diameter row measures right now, or ``None``.
 
     A diameter is measured as twice the radius, so this is the number the row
     holds, not the radius itself.  ``None`` covers an element with no radius and
     one that is gone.
     """
-    radius, resolvable = _size_radius(pts, arcs, circles, constraint)
+    radius, resolvable = _size_radius(pts, arcs, circles, constraint, cache)
     if not resolvable or radius is None:
         return None
     if constraint.get("type") == "Diameter":
@@ -1128,7 +1427,7 @@ def _size_value(pts, arcs, circles, constraint):
     return radius
 
 
-def _size_rows(pts, arcs, circles, constraint):
+def _size_rows(pts, arcs, circles, constraint, cache=None):
     """Residual of a Radius or Diameter: the element must have that size.
 
     A diameter is twice the radius, so its row holds ``2 * radius - value``.  A
@@ -1136,7 +1435,7 @@ def _size_rows(pts, arcs, circles, constraint):
     value produces nothing here; :func:`_unmeasurable` reports the first of
     those instead of letting it pass as satisfied.
     """
-    radius, resolvable = _size_radius(pts, arcs, circles, constraint)
+    radius, resolvable = _size_radius(pts, arcs, circles, constraint, cache)
     if not resolvable or radius is None:
         return []
     try:
@@ -1148,24 +1447,124 @@ def _size_rows(pts, arcs, circles, constraint):
     return [np.array([radius - value])]
 
 
-def _equal_radius_rows(pts, arcs, circles, constraint):
-    """Residual of an EqualRadius: the two radii must agree.
+def _length_of_element(pts, segs, arcs, circles, element):
+    """``(length, resolvable)`` for one segment, arc or circle element.
 
-    One row holds one number: an arc and a circle with the same radius have the
-    same diameter too.  A pair whose element is gone, or whose arc or circle
-    has no radius, produces nothing here; :func:`_unmeasurable` reports the
+    A segment is measured by its straight length, an arc by its length along
+    the curve, and a circle by its circumference.  *resolvable* is false when
+    the element it names is gone: a dangling row is skipped like every other
+    one.  ``None`` with resolvable true means the element is there but has no
+    length to compare: a segment of no length, an arc whose points are in a
+    line, or a circle whose rim point sits on its centre.
+    """
+    kind, number = element
+    if kind == "Segment":
+        if not 0 <= number < len(segs):
+            return None, False
+        try:
+            start, end = segs[number]
+            length = _length3(pts[end] - pts[start])
+        except (IndexError, TypeError):
+            return None, False
+        return (None if length < 1e-12 else length), True
+    if kind == "Arc":
+        if not 0 <= number < len(arcs):
+            return None, False
+        length = _arc_length(pts, arcs[number])
+        if length is None or length < 1e-12:
+            return None, True
+        return length, True
+    if kind == "Circle":
+        if not 0 <= number < len(circles):
+            return None, False
+        radius = _circle_radius_of(pts, circles[number])
+        if radius is None or radius < 1e-12:
+            return None, True
+        return 2.0 * math.pi * radius, True
+    return None, False
+
+
+def _equal_length_impossible(segs, arcs, elements):
+    """Whether a line and an arc in the row share both ends.
+
+    A segment's length is its chord, and an arc's curve between those same two
+    points is always longer while it has any bend at all.  They can never be
+    equal without the arc collapsing to a straight edge, so the row has no
+    length to hold.
+    """
+    segment_ends = []
+    arc_ends = []
+    for kind, number in elements:
+        try:
+            if kind == "Segment":
+                start, end = segs[number]
+                segment_ends.append({int(start), int(end)})
+            elif kind == "Arc":
+                triple = arcs[number]
+                arc_ends.append({int(triple[0]), int(triple[2])})
+        except (IndexError, TypeError, ValueError):
+            continue
+    return any(
+        len(ends) == 2 and any(ends == other for other in arc_ends)
+        for ends in segment_ends
+    )
+
+
+def _equal_length_rows(pts, segs, arcs, circles, constraint):
+    """Residuals of an EqualLength: every length must match the first.
+
+    The first element is the reference; each other element adds one row, so a
+    selection of N elements holds N-1 conditions.  A segment is its straight
+    length, an arc is the length along its curve, and a circle is its
+    circumference.  Elements whose reference is gone are skipped; if fewer
+    than two lengths remain, or one that is there has no length, no row is
+    produced.  :func:`_unmeasurable` reports the latter, and a dangling row is
+    skipped like every other.
+    """
+    elements = _equal_length_elements(constraint)
+    if elements is None or _equal_length_impossible(segs, arcs, elements):
+        return []
+    lengths = []
+    for element in elements:
+        length, resolvable = _length_of_element(
+            pts, segs, arcs, circles, element
+        )
+        if not resolvable:
+            continue
+        if length is None:
+            return []
+        lengths.append(float(length))
+    if len(lengths) < 2:
+        return []
+    reference = lengths[0]
+    return [np.array([length - reference]) for length in lengths[1:]]
+
+
+def _equal_radius_rows(pts, arcs, circles, constraint):
+    """Residuals of an EqualRadius: every radius must match the first.
+
+    The first element is the reference; each other element adds one row, so a
+    selection of N elements holds N-1 conditions.  An arc and a circle with
+    the same radius have the same diameter too.  Elements whose arc or circle
+    is gone are skipped; if fewer than two radii remain, or one that is there
+    has no radius, no row is produced.  :func:`_unmeasurable` reports the
     latter, and a dangling row is skipped like every other.
     """
-    pair = _radius_pair(constraint)
-    if pair is None:
+    elements = _radius_elements(constraint)
+    if elements is None:
         return []
-    first, first_resolves = _radius_of_element(pts, arcs, circles, pair[0])
-    second, second_resolves = _radius_of_element(pts, arcs, circles, pair[1])
-    if not (first_resolves and second_resolves):
+    radii = []
+    for element in elements:
+        radius, resolvable = _radius_of_element(pts, arcs, circles, element)
+        if not resolvable:
+            continue
+        if radius is None:
+            return []
+        radii.append(float(radius))
+    if len(radii) < 2:
         return []
-    if first is None or second is None:
-        return []
-    return [np.array([float(first - second)])]
+    reference = radii[0]
+    return [np.array([radius - reference]) for radius in radii[1:]]
 
 
 def _open_remote_sizes(pts, arcs, constraints, pinned):
@@ -1299,6 +1698,69 @@ def _open_normal_arcs(pts, arcs, circles, constraints, pinned=()):
 
 
 
+def _open_normal_circles(x, point_count, arcs, circles, constraints, free, pinned=()):
+    """Tilt a free circle normal off a flat spot of its angle row.
+
+    An angle row has a peak when its two directions line up or oppose: the
+    slope there is zero, so a central difference cannot see which way to turn.
+    A circle whose normal the solve may turn (one in a rigid group) gets its
+    free normal tilted a thousandth of a radian away from the peak; the normal
+    angle row and the rigid group rows then both have a slope and the solve can
+    take over.  A failed solve puts the geometry back from its own copy.
+    """
+    if not free:
+        return x
+    points, circle_rows = _state_circles(x, point_count, circles, free)
+    moved = x.copy()
+    changed = False
+    for constraint in constraints:
+        kind = constraint.get("type")
+        if kind not in NORMAL_CONSTRAINTS:
+            continue
+        if kind == "NormalAngleAxis":
+            element = _normal_element(constraint)
+            unit = axis_unit(axis_index(constraint))
+        else:
+            pair = normal_pair(constraint)
+            if pair is None:
+                continue
+            element = pair[0]
+            unit = _plane_normal(points, arcs, circle_rows, pair[1])
+        if element is None or element[0] != "Circle" or unit is None:
+            continue
+        number = element[1]
+        offset = free.get(number)
+        if offset is None or not 0 <= number < len(circle_rows):
+            continue
+        facing = _plane_normal(points, arcs, circle_rows, element)
+        if facing is None:
+            continue
+        try:
+            target = math.radians(float(constraint.get("value")))
+        except (TypeError, ValueError):
+            continue
+        current = _angle_between(facing, unit)
+        if abs(current - target) < 1e-9:
+            continue
+        if min(current, math.pi - current) > 1e-4:
+            continue  # the angle already has a slope here
+        helper = np.array([0.0, 0.0, 1.0])
+        if abs(float(np.dot(helper, unit))) > 0.9:
+            helper = np.array([1.0, 0.0, 0.0])
+        across = helper - float(np.dot(helper, unit)) * unit
+        span = float(np.linalg.norm(across))
+        if span < 1e-12:
+            continue
+        across = across / span
+        start = 3 * point_count + offset
+        raw = moved[start : start + 3]
+        length = float(np.linalg.norm(raw))
+        base = raw / length if length > 1e-12 else facing
+        moved[start : start + 3] = base + 1e-3 * across
+        changed = True
+    return moved if changed else x
+
+
 def _row_tolerance(constraint):
     """How far a row may be off before it counts as unsatisfied.
 
@@ -1308,6 +1770,12 @@ def _row_tolerance(constraint):
     that big.  Everything else keeps the flat millionth.
     """
     kind = constraint.get("type")
+    if kind == "RigidGroup":
+        try:
+            frame = [abs(float(value)) for value in constraint.get("frame") or []]
+        except (TypeError, ValueError):
+            frame = []
+        return 1e-6 * max([1.0] + frame)
     if kind not in (
         ("Distance", "AxisDistance", "OnPlane")
         + tuple(PLANE_DISTANCE)
@@ -1369,13 +1837,16 @@ def _unmeasurable(pts, segs, arcs, circles, constraints):
     line has no length or an arc or circle has no radius.  A PerpendicularPlane
     or ParallelPlane has no direction to hold on a segment of no length.  A
     Radius or Diameter on such an arc, or on a circle whose rim point sits on
-    its centre, has no radius, and an EqualRadius on either has nothing to
-    compare.  A SymmetricLine whose mirror segment has no length has no line to
+    its centre, has no radius, and an EqualRadius on any of them has nothing to
+    compare.  An EqualLength with a segment of no length has no size to compare.
+    A SymmetricLine whose mirror segment has no length has no line to
     mirror about.  None of those rows can produce a residual, so the solve
     reports them as not satisfied rather than passing them silently.
     """
     loose = []
     for index, constraint in enumerate(constraints):
+        if constraint.get("helix_grouped_skip"):
+            continue
         kind = constraint.get("type")
         if kind in ("Tangent", "PerpendicularJoint"):
             if kind == "Tangent" and _tangent_remote_pair(constraint) is not None:
@@ -1421,6 +1892,21 @@ def _unmeasurable(pts, segs, arcs, circles, constraints):
             radius, resolvable = _size_radius(pts, arcs, circles, constraint)
             if resolvable and radius is None:
                 loose.append(index)
+        elif kind == "ClockAngle":
+            refs = list(constraint.get("refs") or [])
+            if len(refs) != 1:
+                continue
+            try:
+                segment = segs[int(refs[0])]
+                start, end = segment
+                radial = pts[end] - pts[start]
+            except (IndexError, TypeError, ValueError):
+                continue
+            if _length3(radial) < 1e-12:
+                loose.append(index)
+                continue
+            if _clock_target(pts, segs, arcs, circles, constraint) is None:
+                loose.append(index)
         elif kind == "ArcMid":
             refs = list(constraint.get("refs") or [])
             kinds = list(constraint.get("kinds") or ())
@@ -1439,18 +1925,31 @@ def _unmeasurable(pts, segs, arcs, circles, constraints):
                 continue
             if _length3(last - first) < 1e-12:
                 loose.append(index)
-        elif kind == "EqualRadius":
-            pair = _radius_pair(constraint)
-            if pair is None:
+        elif kind == "EqualLength":
+            elements = _equal_length_elements(constraint)
+            if elements is None:
                 continue
-            radii = [
-                _radius_of_element(pts, arcs, circles, element)
-                for element in pair
-            ]
-            if all(resolvable for _radius, resolvable in radii) and any(
-                radius is None for radius, _resolvable in radii
-            ):
+            if _equal_length_impossible(segs, arcs, elements):
                 loose.append(index)
+                break
+            for element in elements:
+                length, resolvable = _length_of_element(
+                    pts, segs, arcs, circles, element
+                )
+                if resolvable and length is None:
+                    loose.append(index)
+                    break
+        elif kind == "EqualRadius":
+            elements = _radius_elements(constraint)
+            if elements is None:
+                continue
+            for element in elements:
+                radius, resolvable = _radius_of_element(
+                    pts, arcs, circles, element
+                )
+                if resolvable and radius is None:
+                    loose.append(index)
+                    break
         elif kind == "SymmetricLine":
             mirror = _symmetric_line(segs, constraint)
             if mirror is None:
@@ -1517,7 +2016,15 @@ def _hold_tangent_joints(pts, moved, segs, arcs, constraints, pinned):
     by the same offset, which leaves their directions - and so the constraint -
     exactly as the step had them.  A joint with a pinned point is left alone, and
     so is one whose elements the step could not identify.
+
+    Joints that share an element are held as one group.  A chain of tangent
+    segments has several joints, and moving each pair back on its own would
+    stretch the shared element: one common offset for the whole group keeps
+    every element rigid.  The group's first joint is the one put back; the
+    others stay where the step left them, because one translation cannot put
+    several moved joints back at once.
     """
+    rows = []
     for constraint in constraints:
         if constraint.get("type") not in ("Tangent", "PerpendicularJoint"):
             continue
@@ -1525,9 +2032,51 @@ def _hold_tangent_joints(pts, moved, segs, arcs, constraints, pinned):
         if pair is None:
             continue
         first, second, corner_a, corner_b, _ = pair
-        points = sorted(set(first) | set(second))
+        rows.append((sorted(set(first) | set(second)), corner_a, corner_b))
+    if not rows:
+        return
+
+    parent = {}
+
+    def find(index):
+        parent.setdefault(index, index)
+        root = index
+        while parent[root] != root:
+            root = parent[root]
+        while parent[index] != root:
+            nxt = parent[index]
+            parent[index] = root
+            index = nxt
+        return root
+
+    def union(first, second):
+        root = find(first)
+        other = find(second)
+        if root != other:
+            parent[other] = root
+
+    for points, _corner_a, _corner_b in rows:
+        for index in points:
+            parent.setdefault(index, index)
+        for index in points[1:]:
+            union(points[0], index)
+
+    groups = {}
+    for points, corner_a, corner_b in rows:
+        groups.setdefault(find(points[0]), []).append(
+            (points, corner_a, corner_b)
+        )
+    for group in groups.values():
+        points = sorted(
+            {
+                index
+                for row_points, _corner_a, _corner_b in group
+                for index in row_points
+            }
+        )
         if any(index in pinned for index in points):
             continue
+        _row_points, corner_a, corner_b = group[0]
         try:
             offset = 0.5 * (pts[corner_a] + pts[corner_b]) - 0.5 * (
                 moved[corner_a] + moved[corner_b]
@@ -1684,7 +2233,10 @@ def _circle_tangent_rows(pts, segs, arcs, circles, constraint):
     turn it, so the pair pitches and rolls as a whole - and the mode is stored
     with the row, so the solve does not jump between the two answers.
     """
-    pair = _tangent_remote_pair(constraint)
+    if "_remote" in constraint:
+        pair = constraint.get("_remote")
+    else:
+        pair = _tangent_remote_pair(constraint)
     if pair is None:
         return []
     first, second = pair
@@ -1725,7 +2277,10 @@ def _tangent_rim_rows(pts, circles, constraint):
     keeps the control point on the circle, and makes a drag of that point turn
     the plane instead of sliding the point off the edge it belongs to.
     """
-    pair = _tangent_remote_pair(constraint)
+    if "_remote" in constraint:
+        pair = constraint.get("_remote")
+    else:
+        pair = _tangent_remote_pair(constraint)
     if pair is None or not all(kind in ("Circle", "Arc") for kind, _ in pair):
         return []
     rows = []
@@ -1741,7 +2296,9 @@ def _tangent_rim_rows(pts, circles, constraint):
     return rows
 
 
-def _tangent_rows(pts, segs, arcs, circles, constraints, constraint):
+def _tangent_rows(
+    pts, segs, arcs, circles, constraints, constraint, arc_cache=None
+):
     """Residuals of a Tangent at a joint, or on a circle's shape.
 
     Two elements with a joint are tangent when they run in the same direction
@@ -1755,14 +2312,23 @@ def _tangent_rows(pts, segs, arcs, circles, constraints, constraint):
     drawn, which is what makes a joint smooth: the two can run the same way or
     opposite ways.
     """
-    if _tangent_remote_pair(constraint) is not None:
-        return _circle_tangent_rows(pts, segs, arcs, circles, constraint)
-    pair = _tangent_pair(segs, arcs, constraints, constraint)
+    if "_remote" in constraint:
+        if constraint.get("_remote") is not None:
+            return _circle_tangent_rows(pts, segs, arcs, circles, constraint)
+        pair = constraint.get("_joint")
+    else:
+        if _tangent_remote_pair(constraint) is not None:
+            return _circle_tangent_rows(pts, segs, arcs, circles, constraint)
+        pair = _tangent_pair(segs, arcs, constraints, constraint)
     if pair is None:
         return []
     first, second, corner_a, corner_b, kinds = pair
-    direction_a = _tangent_direction(pts, first, kinds[0], corner_a)
-    direction_b = _tangent_direction(pts, second, kinds[1], corner_b)
+    direction_a = _tangent_direction(
+        pts, first, kinds[0], corner_a, arc_cache
+    )
+    direction_b = _tangent_direction(
+        pts, second, kinds[1], corner_b, arc_cache
+    )
     if direction_a is None or direction_b is None:
         return []
     unit_a = _unit(direction_a)
@@ -1773,17 +2339,242 @@ def _tangent_rows(pts, segs, arcs, circles, constraints, constraint):
         # instead, which folds one on top of the other, so the two are not the
         # same constraint at a shared corner.
         return [unit_a + unit_b]
-    # A segment and an arc, or two arcs: the tangent lines coincide, and either
-    # way round counts - an arc stores its curve, not a direction of travel.
+    # A segment and an arc, or two arcs: the tangent lines coincide.  With a
+    # stored sense, the directions also keep the way round they were drawn, so
+    # an arc cannot flip its middle point across its chord to the other branch.
+    try:
+        sense = int(constraint.get("sense"))
+    except (TypeError, ValueError):
+        sense = 0
+    if sense in (-1, 1):
+        target = unit_b if sense > 0 else -unit_b
+        return [_rotation_vector(unit_a, target)]
     return [_cross(unit_a, unit_b)]
+
+
+def _rigid_group_rows(pts, arcs, circles, constraint):
+    """Residuals that keep one rigid group's points and circle normals rigid.
+
+    The anchors are chosen by the document from the group's affine dimension:
+    one anchor for coincident points, two for a line, three for a plane and
+    four for a solid frame.  Only the anchor lengths and angles and each other
+    point's coordinates in that frame are held, which gives a rigid body's 6
+    degrees of freedom (or 5 for collinear points) without the redundant rows
+    of a complete distance graph.
+    """
+    try:
+        dimension = int(constraint.get("dimension", -1))
+        anchors = [int(index) for index in constraint.get("anchors") or []]
+        frame = [float(value) for value in constraint.get("frame") or []]
+    except (TypeError, ValueError):
+        return []
+    if not anchors or any(not 0 <= index < len(pts) for index in anchors):
+        return []
+    origin = pts[anchors[0]]
+    parts = []
+
+    def facing_of(circle_index):
+        if not 0 <= circle_index < len(circles):
+            return None
+        try:
+            facing = np.asarray(circles[circle_index][2], dtype=float)
+        except (IndexError, TypeError, ValueError):
+            return None
+        length = float(np.linalg.norm(facing))
+        if length < 1e-12:
+            return None
+        return facing / length
+
+    def normal_rows(facing, target, basis):
+        """Two independent rows holding *facing* along *target* in the frame.
+
+        The two rows are projections on an orthonormal pair across *target*,
+        built from *basis* so they turn with the group.  Two rows suffice for a
+        unit normal's two tangent directions; a third row would only repeat the
+        radial direction and leave a near-zero singular value.
+        """
+        length = float(np.linalg.norm(target))
+        if length < 1e-12:
+            return None
+        direction = target / length
+        helper = basis[0]
+        best = abs(float(np.dot(direction, helper)))
+        for candidate in basis[1:]:
+            value = abs(float(np.dot(direction, candidate)))
+            if value < best:
+                best = value
+                helper = candidate
+        across = np.cross(direction, helper)
+        span = float(np.linalg.norm(across))
+        if span < 1e-12:
+            return None
+        first = across / span
+        second = np.cross(direction, first)
+        return np.array(
+            [float(np.dot(facing, first)), float(np.dot(facing, second))]
+        )
+
+    def member_parts(members, terms):
+        """One vectorised offset block for the valid *members* of this group."""
+        indices = []
+        coefficients = []
+        for member in members:
+            index = int(member[0])
+            if not 0 <= index < len(pts):
+                continue
+            coeffs = list(member[1] or [])
+            row = []
+            for depth in range(len(terms)):
+                row.append(
+                    float(coeffs[depth]) if len(coeffs) > depth else 0.0
+                )
+            indices.append(index)
+            coefficients.append(row)
+        if not indices:
+            return None
+        offsets = pts[indices] - origin
+        for depth, term in enumerate(terms):
+            alpha = np.asarray(coefficients, dtype=float)[:, depth : depth + 1]
+            offsets = offsets - alpha * term
+        return offsets.ravel()
+
+    try:
+        if dimension == 0:
+            indices = []
+            for member in constraint.get("members") or []:
+                index = int(member[0])
+                if 0 <= index < len(pts):
+                    indices.append(index)
+            if indices:
+                parts.append((pts[indices] - origin).ravel())
+        elif dimension == 1:
+            if len(anchors) < 2 or len(frame) < 1:
+                return []
+            u = pts[anchors[1]] - origin
+            length_u = float(np.linalg.norm(u))
+            if length_u < 1e-12:
+                return []
+            parts.append(np.array([length_u - frame[0]]))
+            block = member_parts(
+                constraint.get("members") or [], [u]
+            )
+            if block is not None:
+                parts.append(block)
+            unit_u = u / length_u
+            for normal_row in constraint.get("normals") or []:
+                try:
+                    circle_index = int(normal_row.get("circle"))
+                    dot_value = float(normal_row.get("dot", 0.0))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                facing = facing_of(circle_index)
+                if facing is None:
+                    continue
+                parts.append(
+                    np.array([float(np.dot(facing, unit_u)) - dot_value])
+                )
+        elif dimension == 2:
+            if len(anchors) < 3 or len(frame) < 3:
+                return []
+            u = pts[anchors[1]] - origin
+            v = pts[anchors[2]] - origin
+            length_u = float(np.linalg.norm(u))
+            length_v = float(np.linalg.norm(v))
+            if length_u < 1e-12 or length_v < 1e-12:
+                return []
+            parts.append(
+                np.array(
+                    [
+                        length_u - frame[0],
+                        length_v - frame[1],
+                        float(np.dot(u, v) / (length_u * length_v)) - frame[2],
+                    ]
+                )
+            )
+            block = member_parts(constraint.get("members") or [], [u, v])
+            if block is not None:
+                parts.append(block)
+            w = np.cross(u, v)
+            for normal_row in constraint.get("normals") or []:
+                try:
+                    circle_index = int(normal_row.get("circle"))
+                    coeffs = [
+                        float(value) for value in normal_row.get("coeffs") or []
+                    ]
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                facing = facing_of(circle_index)
+                if facing is None or len(coeffs) < 3:
+                    continue
+                target = coeffs[0] * u + coeffs[1] * v + coeffs[2] * w
+                extra = normal_rows(facing, target, [u, v, w])
+                if extra is not None:
+                    parts.append(extra)
+        elif dimension == 3:
+            if len(anchors) < 4 or len(frame) < 6:
+                return []
+            u = pts[anchors[1]] - origin
+            v = pts[anchors[2]] - origin
+            w = pts[anchors[3]] - origin
+            length_u = float(np.linalg.norm(u))
+            length_v = float(np.linalg.norm(v))
+            length_w = float(np.linalg.norm(w))
+            if min(length_u, length_v, length_w) < 1e-12:
+                return []
+            parts.append(
+                np.array(
+                    [
+                        length_u - frame[0],
+                        length_v - frame[1],
+                        length_w - frame[2],
+                        float(np.dot(u, v) / (length_u * length_v)) - frame[3],
+                        float(np.dot(u, w) / (length_u * length_w)) - frame[4],
+                        float(np.dot(v, w) / (length_v * length_w)) - frame[5],
+                    ]
+                )
+            )
+            block = member_parts(
+                constraint.get("members") or [], [u, v, w]
+            )
+            if block is not None:
+                parts.append(block)
+            for normal_row in constraint.get("normals") or []:
+                try:
+                    circle_index = int(normal_row.get("circle"))
+                    coeffs = [
+                        float(value) for value in normal_row.get("coeffs") or []
+                    ]
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                facing = facing_of(circle_index)
+                if facing is None or len(coeffs) < 3:
+                    continue
+                target = coeffs[0] * u + coeffs[1] * v + coeffs[2] * w
+                extra = normal_rows(facing, target, [u, v, w])
+                if extra is not None:
+                    parts.append(extra)
+        else:
+            return []
+    except (IndexError, TypeError, ValueError):
+        return []
+    if not parts:
+        return []
+    # One flat row keeps the step fast to assemble; _residuals expands its
+    # owners by the row's length, so every scalar keeps its constraint owner.
+    if len(parts) == 1:
+        return [parts[0]]
+    return [np.concatenate(parts)]
 
 
 def _residuals(pts, segs, constraints, origin, normal, arcs=(), circles=()):
     """Residuals and, for each residual row, the constraint that produced it."""
     rows = []
     owners = []
+    arc_cache = {}
 
     for index, constraint in enumerate(constraints):
+        if constraint.get("helix_grouped_skip"):
+            continue
         kind = constraint.get("type")
         refs = list(constraint.get("refs") or [])
         value = constraint.get("value")
@@ -1878,30 +2669,50 @@ def _residuals(pts, segs, constraints, origin, normal, arcs=(), circles=()):
                     )
                 )
 
-            elif kind in ("Parallel", "Perpendicular", "EqualLength"):
+            elif kind == "SymmetricAxis":
+                # Two points are mirror images across a global axis through
+                # the sketch plane origin when their midpoint lies on the axis
+                # and their chord is square to it.  The pair is free to move
+                # along the axis and to orbit it in opposite positions.
+                first, second = refs[0], refs[1]
+                unit = axis_unit(axis_index(constraint))
+                if unit is None:
+                    continue
+                here = point_at(pts, first, origin) - origin
+                there = point_at(pts, second, origin) - origin
+                produced.append(
+                    here + there - 2.0 * float(np.dot(here, unit)) * unit
+                )
+
+            elif kind in ("Parallel", "Perpendicular"):
                 first = segs[refs[0]]
                 second = segs[refs[1]]
                 direction_a = pts[first[0]] - pts[first[1]]
                 direction_b = pts[second[0]] - pts[second[1]]
                 if kind == "Parallel":
                     produced.append(_cross(_unit(direction_a), _unit(direction_b)))
-                elif kind == "Perpendicular":
-                    produced.append(np.array([float(np.dot(_unit(direction_a), _unit(direction_b)))]))
+                else:
+                    produced.append(
+                        np.array(
+                            [float(np.dot(_unit(direction_a), _unit(direction_b)))]
+                        )
+                    )
                     if constraint.get("meet"):
                         # The row aims the two lines at one point as well as
                         # holding their directions square.
                         produced.extend(
                             _aim_rows(pts, segs, refs, direction_a, direction_b)
                         )
-                else:
-                    produced.append(
-                        np.array(
-                            [
-                                float(np.linalg.norm(direction_a))
-                                - float(np.linalg.norm(direction_b))
-                            ]
-                        )
-                    )
+
+            elif kind == "EqualLength":
+                # Segments, arcs and circles share one length: a selection of N
+                # elements holds N-1 conditions, one per element after the
+                # first.  A segment is measured by its straight length, an arc
+                # by its length along the curve, and a circle by its
+                # circumference.
+                produced.extend(
+                    _equal_length_rows(pts, segs, arcs, circles, constraint)
+                )
 
             elif kind == "Collinear":
                 # Two segments on one endless line: their directions agree, and
@@ -1984,7 +2795,15 @@ def _residuals(pts, segs, constraints, origin, normal, arcs=(), circles=()):
                 # keeps its rim point in its own plane, so that control point
                 # turns the plane rather than leaving the rim behind.
                 produced.extend(
-                    _tangent_rows(pts, segs, arcs, circles, constraints, constraint)
+                    _tangent_rows(
+                        pts,
+                        segs,
+                        arcs,
+                        circles,
+                        constraints,
+                        constraint,
+                        arc_cache,
+                    )
                 )
                 produced.extend(_tangent_rim_rows(pts, circles, constraint))
 
@@ -2040,7 +2859,9 @@ def _residuals(pts, segs, constraints, origin, normal, arcs=(), circles=()):
             elif kind in SIZE_CONSTRAINTS:
                 # One size, held on the arc or circle it names: a radius as it
                 # is, a diameter as twice it.
-                produced.extend(_size_rows(pts, arcs, circles, constraint))
+                produced.extend(
+                    _size_rows(pts, arcs, circles, constraint, arc_cache)
+                )
 
             elif kind == "OnCircle":
                 # A point held on a circle's edge: it lies in the circle's
@@ -2181,6 +3002,61 @@ def _residuals(pts, segs, constraints, origin, normal, arcs=(), circles=()):
                     produced.extend(
                         _normal_element_rows(pts, arcs, circles, constraint)
                     )
+
+            elif kind == "RigidGroup":
+                # Hidden row of a rigid group: anchor lengths and angles plus
+                # member coordinates in that frame, and circle facings in it.
+                produced.extend(
+                    _rigid_group_rows(pts, arcs, circles, constraint)
+                )
+
+            elif kind == "ArcOrientation":
+                # A drag-only row: keep an arc from flattening through its
+                # chord or turning inside out.  The signed sine of the triangle
+                # the three points span changes smoothly through zero, so a
+                # step that nearly flips a flat arc still has a slope to bring
+                # it back.  A normal dot product, by contrast, jumps between
+                # +1 and -1 and has no slope at the flipped side.
+                numbers = [int(ref) for ref in refs]
+                if len(numbers) != 1 or not 0 <= numbers[0] < len(arcs):
+                    continue
+                try:
+                    first = pts[arcs[numbers[0]][0]]
+                    across = pts[arcs[numbers[0]][1]] - first
+                    along = pts[arcs[numbers[0]][2]] - first
+                except (IndexError, TypeError, ValueError):
+                    continue
+                sides = _length3(across) * _length3(along)
+                if sides < 1e-12:
+                    continue
+                try:
+                    wanted = np.asarray(constraint.get("normal"), dtype=float)
+                except (TypeError, ValueError):
+                    continue
+                length = float(np.linalg.norm(wanted))
+                if length < 1e-12:
+                    continue
+                wanted = wanted / length
+                signed = float(_dot3(_cross(across, along), wanted)) / sides
+                margin = float(constraint.get("margin", 0.0))
+                deficit = margin - signed
+                produced.append(np.array([deficit if deficit > 0.0 else 0.0]))
+
+            elif kind == "ClockAngle":
+                # A radial construction line held at a clock angle around the
+                # mother path or spiral centre.  Only its direction is held;
+                # its length stays free so the radius can be dragged.  The
+                # residual is the rotation vector from the radial direction to
+                # the target: unlike a plain unit-vector difference it stays
+                # well conditioned at every angle, including a quarter turn.
+                if len(refs) != 1:
+                    continue
+                segment = segs[int(refs[0])]
+                radial = pts[segment[1]] - pts[segment[0]]
+                target = _clock_target(pts, segs, arcs, circles, constraint)
+                if target is None:
+                    continue
+                produced.append(_rotation_vector(_unit(radial), target))
 
             elif kind in ("ParallelAxis", "PerpendicularAxis", "AngleAxis"):
                 # A segment held against one global axis: along it, square to
@@ -2359,6 +3235,48 @@ def _lines_normal(moved, segs, refs, direction_a, direction_b, fallback):
     if size < 1e-12:
         return fallback
     return normal / size
+
+
+def _open_clock_angles(pts, segs, arcs, circles, constraints, pinned):
+    """Turn a radial helper a little when it sits exactly opposite its target.
+
+    The rotation-vector residual has no single axis at half a turn, so a
+    five-degree turn about any square axis gives the solve a direction to
+    follow.  A pinned helper is left alone.
+    """
+    moved = pts.copy()
+    for constraint in constraints:
+        if constraint.get("helix_grouped_skip"):
+            continue
+        if constraint.get("type") != "ClockAngle":
+            continue
+        refs = list(constraint.get("refs") or [])
+        if len(refs) != 1:
+            continue
+        try:
+            segment = segs[int(refs[0])]
+            mother, helper = int(segment[0]), int(segment[1])
+            radial = moved[helper] - moved[mother]
+        except (IndexError, TypeError, ValueError):
+            continue
+        if helper in pinned or _length3(radial) < 1e-12:
+            continue
+        target = _clock_target(moved, segs, arcs, circles, constraint)
+        if target is None:
+            continue
+        direction = _unit(radial)
+        if _dot3(direction, target) > -0.99:
+            continue
+        helper_axis = np.array([1.0, 0.0, 0.0])
+        if abs(float(np.dot(direction, helper_axis))) > 0.9:
+            helper_axis = np.array([0.0, 1.0, 0.0])
+        axis = _unit(_cross(direction, helper_axis))
+        if _length3(axis) < 1e-9:
+            continue
+        moved[helper] = moved[mother] + _turned(
+            radial, axis, math.radians(5.0)
+        )
+    return moved
 
 
 def _open_collinear_lines(pts, segs, constraints, pinned):
@@ -2639,6 +3557,167 @@ def _open_flat_perpendicular_joints(pts, segs, arcs, constraints, normal, pinned
     return moved
 
 
+def _open_tangent_chains(pts, segs, arcs, constraints, pinned):
+    """Turn each open chain of joint Tangents onto one smooth path.
+
+    A chain of Tangent rows has many joints and no single pair to nudge.  The
+    least-squares step would rather slide the joints than turn the elements, so
+    it can crawl or stall.  Each open chain is walked from one end: every next
+    element is turned about its joint until its tangent meets the previous
+    element's tangent, and a Coincident joint is then slid back together.  The
+    turn is rigid, so lengths, radii and shapes stay as they are.  A closed
+    chain, a branch, a pinned element, or an element with no tangent there is
+    left to the solve.
+    """
+    moved = pts.copy()
+    nodes = {}
+    edges = {}
+    for constraint in constraints:
+        if constraint.get("type") != "Tangent":
+            continue
+        if _tangent_remote_pair(constraint) is not None:
+            continue
+        pair = _tangent_pair(segs, arcs, constraints, constraint)
+        if pair is None:
+            continue
+        first, second, corner_a, corner_b, kinds = pair
+        entries = []
+        for element, kind, corner in (
+            (first, kinds[0], corner_a),
+            (second, kinds[1], corner_b),
+        ):
+            if kind not in ("Segment", "Arc"):
+                continue
+            if kind == "Arc" and corner not in (element[0], element[2]):
+                continue
+            key = (kind, tuple(element))
+            if key not in nodes:
+                nodes[key] = {"element": element, "kind": kind}
+                edges[key] = []
+            entries.append((key, corner))
+        if len(entries) == 2:
+            (first_key, first_corner), (second_key, second_corner) = entries
+            if first_key != second_key:
+                edges[first_key].append(
+                    (second_key, first_corner, second_corner)
+                )
+                edges[second_key].append(
+                    (first_key, second_corner, first_corner)
+                )
+
+    def node_order(key):
+        return (key[0], key[1])
+
+    seen = set()
+    for key in sorted(nodes, key=node_order):
+        if key in seen:
+            continue
+        component = []
+        stack = [key]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            component.append(current)
+            for neighbour, _here, _there in edges[current]:
+                if neighbour not in seen:
+                    stack.append(neighbour)
+        if len(component) < 2:
+            continue
+        if any(len(edges[node]) > 2 for node in component):
+            continue
+        ends = [node for node in component if len(edges[node]) == 1]
+        if len(ends) != 2:
+            continue
+        start = min(ends, key=node_order)
+        order = [(start, None, None)]
+        current = start
+        previous = None
+        while True:
+            options = [
+                edge for edge in edges[current] if edge[0] != previous
+            ]
+            if not options:
+                break
+            neighbour, corner_here, corner_there = options[0]
+            order.append((neighbour, corner_there, corner_here))
+            previous, current = current, neighbour
+        if len(order) != len(component):
+            continue
+
+        trial = moved.copy()
+        aligned = True
+        for slot in range(1, len(order)):
+            previous_key = order[slot - 1][0]
+            key, corner, previous_corner = order[slot]
+            previous_entry = nodes[previous_key]
+            entry = nodes[key]
+            previous_direction = _tangent_direction(
+                trial,
+                previous_entry["element"],
+                previous_entry["kind"],
+                previous_corner,
+            )
+            element = entry["element"]
+            if any(index in pinned for index in element if index != corner):
+                aligned = False
+                break
+            if corner in pinned and previous_corner != corner:
+                aligned = False
+                break
+            if previous_corner == corner:
+                # The previous element turned about this shared point, so the
+                # point moved.  Carry the next element with it before reading
+                # its direction: otherwise the shared point would stretch the
+                # next element instead of moving its whole shape.
+                shift = trial[corner] - pts[corner]
+                if float(np.linalg.norm(shift)) > 1e-12:
+                    for index in element:
+                        if index != corner:
+                            trial[index] = trial[index] + shift
+            direction = _tangent_direction(
+                trial, element, entry["kind"], corner
+            )
+            if previous_direction is None or direction is None:
+                aligned = False
+                break
+            previous_unit = _unit(previous_direction)
+            unit = _unit(direction)
+            if (
+                previous_entry["kind"] == "Segment"
+                and entry["kind"] == "Segment"
+            ):
+                target = -previous_unit
+            elif float(np.dot(unit, previous_unit)) >= 0.0:
+                target = previous_unit
+            else:
+                target = -previous_unit
+            axis = _cross(unit, target)
+            size = float(np.linalg.norm(axis))
+            angle = 0.0
+            if size >= 1e-12:
+                axis = axis / size
+                angle = math.acos(
+                    max(-1.0, min(1.0, float(np.dot(unit, target))))
+                )
+            if angle >= 1e-12:
+                anchor = trial[corner]
+                for index in element:
+                    if index == corner:
+                        continue
+                    trial[index] = anchor + _turned(
+                        trial[index] - anchor, axis, angle
+                    )
+            if previous_corner != corner:
+                offset = trial[previous_corner] - trial[corner]
+                for index in element:
+                    trial[index] = trial[index] + offset
+        if aligned:
+            moved = trial
+    return moved
+
+
 def _open_flat_tangents(pts, segs, arcs, constraints, normal, pinned):
     """Turn one element a little where a Tangent has no slope at all.
 
@@ -2867,8 +3946,8 @@ def _turn_not_stretch(pts, candidate, segs, constraints, pinned=(), arcs=()):
     each about
     its own middle.  A Tangent is held the same way: each of its segments keeps
     its length, so a smooth joint is made by turning the elements rather than
-    growing them, and the point they share is put back where it was, so the
-    joint does not slide along the line it settles on.  An arm whose far end is
+    growing them, and the group's first joint is put back where it was, so the
+    chain does not slide away as a whole.  An arm whose far end is
     pinned by a Lock is left alone, so the other arm turns instead of dragging
     the pinned point, and an arm a Distance dimensions is left to the Distance,
     so its partner still turns in place.  The caller keeps the plain step when
@@ -2884,6 +3963,15 @@ def _turn_not_stretch(pts, candidate, segs, constraints, pinned=(), arcs=()):
             dimensioned.add(frozenset((int(refs[0]), int(refs[1]))))
         except (IndexError, TypeError, ValueError):
             continue
+    # A tangent chain names the same segment in two joints.  Scaling each
+    # segment once about one end is not enough: moving that end changes the
+    # direction of the next segment, so the solve would trade the turn for a
+    # stretch.  Walk each connected group from an end instead, and put every
+    # segment back on the direction the step gave it.  The joint with the
+    # previous segment is the anchor, so the next segment starts from the place
+    # the previous one left it.
+    tangent_nodes = {}
+    tangent_edges = {}
     for constraint in constraints:
         if constraint.get("type") not in ("Tangent", "PerpendicularJoint"):
             continue
@@ -2891,6 +3979,7 @@ def _turn_not_stretch(pts, candidate, segs, constraints, pinned=(), arcs=()):
         if pair is None:
             continue
         first, second, corner_a, corner_b, kinds = pair
+        entries = []
         for element, kind, corner in (
             (first, kinds[0], corner_a),
             (second, kinds[1], corner_b),
@@ -2901,17 +3990,93 @@ def _turn_not_stretch(pts, candidate, segs, constraints, pinned=(), arcs=()):
             if not tips:
                 continue
             tip = tips[0]
+            key = frozenset(element)
+            if key not in tangent_nodes:
+                try:
+                    direction = moved[tip] - moved[corner]
+                    span = float(np.linalg.norm(direction))
+                    length = float(np.linalg.norm(pts[tip] - pts[corner]))
+                except (IndexError, TypeError):
+                    continue
+                if span < 1e-12 or length < 1e-12:
+                    continue
+                tangent_nodes[key] = {
+                    "element": element,
+                    "default_corner": corner,
+                    "direction": direction / span,
+                    "length": length,
+                }
+                tangent_edges[key] = []
+            entries.append((key, corner))
+        if len(entries) == 2:
+            (first_key, first_corner), (second_key, second_corner) = entries
+            if first_key != second_key:
+                tangent_edges[first_key].append((second_key, first_corner))
+                tangent_edges[second_key].append((first_key, second_corner))
+
+    def node_order(key):
+        return tuple(sorted(key))
+
+    seen = set()
+    for key in sorted(tangent_nodes, key=node_order):
+        if key in seen:
+            continue
+        component = []
+        stack = [key]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            component.append(current)
+            for neighbour, _corner in tangent_edges[current]:
+                if neighbour not in seen:
+                    stack.append(neighbour)
+        starts = [
+            node for node in component if len(tangent_edges[node]) <= 1
+        ]
+        start = min(starts or component, key=node_order)
+        order = []
+        visited = set()
+        current = start
+        previous = None
+        anchor = None
+        while current not in visited:
+            visited.add(current)
+            order.append((current, anchor))
+            options = [
+                (neighbour, corner)
+                for neighbour, corner in tangent_edges[current]
+                if neighbour != previous
+            ]
+            if not options:
+                break
+            neighbour, _corner = min(
+                options, key=lambda item: node_order(item[0])
+            )
+            anchor = next(
+                corner
+                for other, corner in tangent_edges[neighbour]
+                if other == current
+            )
+            previous, current = current, neighbour
+        for node in component:
+            if node not in visited:
+                order.append((node, None))
+        for node, anchor_corner in order:
+            entry = tangent_nodes[node]
+            corner = (
+                anchor_corner
+                if anchor_corner is not None
+                else entry["default_corner"]
+            )
+            tips = [index for index in entry["element"] if index != corner]
+            if not tips:
+                continue
+            tip = tips[0]
             if tip in pinned or frozenset((corner, tip)) in dimensioned:
                 continue
-            try:
-                radius = float(np.linalg.norm(pts[tip] - pts[corner]))
-                offset = moved[tip] - moved[corner]
-            except (IndexError, TypeError):
-                continue
-            span = float(np.linalg.norm(offset))
-            if radius < 1e-12 or span < 1e-12:
-                continue
-            moved[tip] = moved[corner] + offset * (radius / span)
+            moved[tip] = moved[corner] + entry["direction"] * entry["length"]
     _hold_tangent_joints(pts, moved, segs, arcs, constraints, pinned)
     for constraint in constraints:
         if constraint.get("type") not in ("PerpendicularPlane", "ParallelPlane"):
@@ -3027,6 +4192,16 @@ def _free_circle_normals(constraints, circles):
                     held.add(int(index))
     free = {}
     for constraint in constraints:
+        if constraint.get("type") != "RigidGroup":
+            continue
+        for normal_row in constraint.get("normals") or []:
+            try:
+                number = int(normal_row.get("circle"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if 0 <= number < len(circles) and number not in free:
+                free[number] = 3 * len(free)
+    for constraint in constraints:
         if constraint.get("type") != "Tangent":
             continue
         pair = _tangent_remote_pair(constraint)
@@ -3082,6 +4257,629 @@ def _evaluate(x, point_count, segs, constraints, origin, normal, arcs, circles, 
     )
 
 
+def _rigid_group_analytic_block(x, point_count, constraint):
+    """Analytic Jacobian block of a rigid group without circle normals.
+
+    The frame rows only measure anchor lengths and angles, and every member row
+    is linear in its own point and the anchor points.  Building the block from
+    those formulas avoids the repeated full-group evaluations a numeric
+    Jacobian would do.  ``None`` leaves the numeric path for a group with
+    circle normal rows or an unexpected shape.
+    """
+    try:
+        dimension = int(constraint.get("dimension", -1))
+        anchors = [int(index) for index in constraint.get("anchors") or []]
+        frame = [float(value) for value in constraint.get("frame") or []]
+    except (TypeError, ValueError):
+        return None
+    if constraint.get("normals"):
+        return None
+    if not anchors or any(not 0 <= index < point_count for index in anchors):
+        return None
+    if dimension == 0:
+        if len(anchors) < 1:
+            return None
+    elif dimension == 1:
+        if len(anchors) < 2 or len(frame) < 1:
+            return None
+    elif dimension == 2:
+        if len(anchors) < 3 or len(frame) < 3:
+            return None
+    elif dimension == 3:
+        if len(anchors) < 4 or len(frame) < 6:
+            return None
+    else:
+        return None
+
+    def unit_and_length(vector):
+        length = float(np.linalg.norm(vector))
+        if length < 1e-12:
+            return None, length
+        return vector / length, length
+
+    def add_gradient(block, row, point, gradient):
+        if not 0 <= point < point_count:
+            return
+        column = 3 * point
+        block[row, column : column + 3] += gradient
+
+    def start_block(rows):
+        return np.zeros((rows, x.size), dtype=float)
+
+    def member_data():
+        indices = []
+        coefficients = []
+        for member in constraint.get("members") or []:
+            try:
+                index = int(member[0])
+            except (IndexError, TypeError, ValueError):
+                return None, None
+            if not 0 <= index < point_count:
+                continue
+            raw = list(member[1] or [])
+            row = []
+            for depth in range(3):
+                try:
+                    row.append(float(raw[depth]) if len(raw) > depth else 0.0)
+                except (TypeError, ValueError):
+                    return None, None
+            indices.append(index)
+            coefficients.append(row)
+        return indices, np.asarray(coefficients, dtype=float)
+
+    try:
+        indices, coefficients = member_data()
+        if indices is None:
+            return None
+        member_count = len(indices)
+        origin_index = anchors[0]
+        if dimension == 0:
+            block = start_block(3 * member_count)
+            cursor = 0
+            for index in indices:
+                for axis in range(3):
+                    block[cursor + axis, 3 * index + axis] += 1.0
+                    block[cursor + axis, 3 * origin_index + axis] -= 1.0
+                cursor += 3
+            return block
+
+        if dimension == 1:
+            u = x[3 * anchors[1] : 3 * anchors[1] + 3] - x[
+                3 * origin_index : 3 * origin_index + 3
+            ]
+            unit_u, length_u = unit_and_length(u)
+            if unit_u is None:
+                return None
+            block = start_block(1 + 3 * member_count)
+            add_gradient(block, 0, anchors[1], unit_u)
+            add_gradient(block, 0, origin_index, -unit_u)
+            cursor = 1
+            for slot, index in enumerate(indices):
+                alpha = coefficients[slot, 0]
+                for axis in range(3):
+                    block[cursor + axis, 3 * index + axis] += 1.0
+                    block[cursor + axis, 3 * anchors[1] + axis] -= alpha
+                    block[cursor + axis, 3 * origin_index + axis] -= 1.0 - alpha
+                cursor += 3
+            return block
+
+        if dimension == 2:
+            origin = x[3 * origin_index : 3 * origin_index + 3]
+            u = x[3 * anchors[1] : 3 * anchors[1] + 3] - origin
+            v = x[3 * anchors[2] : 3 * anchors[2] + 3] - origin
+            unit_u, length_u = unit_and_length(u)
+            unit_v, length_v = unit_and_length(v)
+            if unit_u is None or unit_v is None:
+                return None
+            block = start_block(3 + 3 * member_count)
+            cosine = float(np.dot(u, v) / (length_u * length_v))
+            # Row 0: |u|.
+            add_gradient(block, 0, anchors[1], unit_u)
+            add_gradient(block, 0, origin_index, -unit_u)
+            # Row 1: |v|.
+            add_gradient(block, 1, anchors[2], unit_v)
+            add_gradient(block, 1, origin_index, -unit_v)
+            # Row 2: cos(angle between u and v).
+            grad_u = unit_v / length_u - cosine * unit_u / length_u
+            grad_v = unit_u / length_v - cosine * unit_v / length_v
+            add_gradient(block, 2, anchors[1], grad_u)
+            add_gradient(block, 2, anchors[2], grad_v)
+            add_gradient(block, 2, origin_index, -(grad_u + grad_v))
+            cursor = 3
+            for slot, index in enumerate(indices):
+                alpha = coefficients[slot, 0]
+                beta = coefficients[slot, 1]
+                for axis in range(3):
+                    block[cursor + axis, 3 * index + axis] += 1.0
+                    block[cursor + axis, 3 * anchors[1] + axis] -= alpha
+                    block[cursor + axis, 3 * anchors[2] + axis] -= beta
+                    block[cursor + axis, 3 * origin_index + axis] -= (
+                        1.0 - alpha - beta
+                    )
+                cursor += 3
+            return block
+
+        origin = x[3 * origin_index : 3 * origin_index + 3]
+        u = x[3 * anchors[1] : 3 * anchors[1] + 3] - origin
+        v = x[3 * anchors[2] : 3 * anchors[2] + 3] - origin
+        w = x[3 * anchors[3] : 3 * anchors[3] + 3] - origin
+        unit_u, length_u = unit_and_length(u)
+        unit_v, length_v = unit_and_length(v)
+        unit_w, length_w = unit_and_length(w)
+        if unit_u is None or unit_v is None or unit_w is None:
+            return None
+        block = start_block(6 + 3 * member_count)
+        add_gradient(block, 0, anchors[1], unit_u)
+        add_gradient(block, 0, origin_index, -unit_u)
+        add_gradient(block, 1, anchors[2], unit_v)
+        add_gradient(block, 1, origin_index, -unit_v)
+        add_gradient(block, 2, anchors[3], unit_w)
+        add_gradient(block, 2, origin_index, -unit_w)
+
+        def cosine_gradients(
+            first, second, unit_first, unit_second, length_first, length_second
+        ):
+            value = float(np.dot(first, second) / (length_first * length_second))
+            grad_first = unit_second / length_first - value * unit_first / length_first
+            grad_second = unit_first / length_second - value * unit_second / length_second
+            return grad_first, grad_second
+
+        grad_u, grad_v = cosine_gradients(
+            u, v, unit_u, unit_v, length_u, length_v
+        )
+        add_gradient(block, 3, anchors[1], grad_u)
+        add_gradient(block, 3, anchors[2], grad_v)
+        add_gradient(block, 3, origin_index, -(grad_u + grad_v))
+        grad_u, grad_w = cosine_gradients(
+            u, w, unit_u, unit_w, length_u, length_w
+        )
+        add_gradient(block, 4, anchors[1], grad_u)
+        add_gradient(block, 4, anchors[3], grad_w)
+        add_gradient(block, 4, origin_index, -(grad_u + grad_w))
+        grad_v, grad_w = cosine_gradients(
+            v, w, unit_v, unit_w, length_v, length_w
+        )
+        add_gradient(block, 5, anchors[2], grad_v)
+        add_gradient(block, 5, anchors[3], grad_w)
+        add_gradient(block, 5, origin_index, -(grad_v + grad_w))
+        cursor = 6
+        for slot, index in enumerate(indices):
+            alpha = coefficients[slot, 0]
+            beta = coefficients[slot, 1]
+            gamma = coefficients[slot, 2]
+            for axis in range(3):
+                block[cursor + axis, 3 * index + axis] += 1.0
+                block[cursor + axis, 3 * anchors[1] + axis] -= alpha
+                block[cursor + axis, 3 * anchors[2] + axis] -= beta
+                block[cursor + axis, 3 * anchors[3] + axis] -= gamma
+                block[cursor + axis, 3 * origin_index + axis] -= (
+                    1.0 - alpha - beta - gamma
+                )
+            cursor += 3
+        return block
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _rigid_group_jacobian_rows(
+    x, point_count, arcs, circles, free, constraint
+):
+    """The Jacobian rows of one rigid-group constraint, or ``None``.
+
+    A rigid group's member rows are linear in their own member point, and its
+    frame and normal rows depend only on its handful of anchor points and free
+    circle normals.  Building this block with those few finite differences and
+    an identity block for every member avoids re-evaluating the whole group for
+    every coordinate of the sketch, which is what made dragging a large group
+    slow.  ``None`` leaves the general finite-difference path to handle a row
+    that cannot be read this way.
+    """
+    free = free or {}
+    size = x.size
+    analytic = _rigid_group_analytic_block(x, point_count, constraint)
+    if analytic is not None:
+        return analytic
+    try:
+        dimension = int(constraint.get("dimension", -1))
+        anchors = [int(index) for index in constraint.get("anchors") or []]
+    except (TypeError, ValueError):
+        return None
+    frame_rows = {0: 0, 1: 1, 2: 3, 3: 6}.get(dimension)
+    if frame_rows is None:
+        return None
+    if not anchors or any(not 0 <= index < point_count for index in anchors):
+        return None
+    points, circle_rows = _state_circles(x, point_count, circles, free)
+
+    def as_vector(rows):
+        if not rows:
+            return np.zeros(0, dtype=float)
+        return np.concatenate(
+            [np.atleast_1d(np.asarray(row, dtype=float)) for row in rows]
+        )
+
+    base_rows = _rigid_group_rows(points, arcs, circle_rows, constraint)
+    if not base_rows:
+        return None
+    base = as_vector(base_rows)
+    rows = base.size
+    block = np.zeros((rows, size), dtype=float)
+
+    # Anchor lengths, angles and member offsets depend on the anchor points
+    # only: at most four points, so twelve variables, not the whole group.
+    try:
+        for point in sorted(set(anchors)):
+            for axis in range(3):
+                column = 3 * point + axis
+                step = _EPSILON * max(1.0, abs(float(x[column])))
+                forward = points.copy()
+                forward[point, axis] += step
+                backward = points.copy()
+                backward[point, axis] -= step
+                plus_rows = _rigid_group_rows(
+                    forward, arcs, circle_rows, constraint
+                )
+                minus_rows = _rigid_group_rows(
+                    backward, arcs, circle_rows, constraint
+                )
+                if len(plus_rows) != len(base_rows) or len(minus_rows) != len(base_rows):
+                    return None
+                plus = as_vector(plus_rows)
+                minus = as_vector(minus_rows)
+                if plus.size != rows or minus.size != rows:
+                    return None
+                block[:, column] += (plus - minus) / (2.0 * step)
+    except (IndexError, TypeError, ValueError):
+        return None
+
+    # A circle whose normal the solve may turn adds variables after the point
+    # coordinates.  The group's normal rows depend on those three components
+    # through the normalised facing the state already uses.
+    normal_circles = set()
+    for normal_row in constraint.get("normals") or []:
+        try:
+            circle_index = int(normal_row.get("circle"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if circle_index in free:
+            normal_circles.add(circle_index)
+    for circle_index in sorted(normal_circles):
+        offset = 3 * point_count + int(free[circle_index])
+        for component in range(3):
+            column = offset + component
+            if column >= size:
+                return None
+            step = _EPSILON * max(1.0, abs(float(x[column])))
+            forward = x.copy()
+            forward[column] += step
+            backward = x.copy()
+            backward[column] -= step
+            plus_points, plus_circles = _state_circles(
+                forward, point_count, circles, free
+            )
+            minus_points, minus_circles = _state_circles(
+                backward, point_count, circles, free
+            )
+            plus_rows = _rigid_group_rows(
+                plus_points, arcs, plus_circles, constraint
+            )
+            minus_rows = _rigid_group_rows(
+                minus_points, arcs, minus_circles, constraint
+            )
+            if len(plus_rows) != len(base_rows) or len(minus_rows) != len(base_rows):
+                return None
+            plus = as_vector(plus_rows)
+            minus = as_vector(minus_rows)
+            if plus.size != rows or minus.size != rows:
+                return None
+            block[:, column] += (plus - minus) / (2.0 * step)
+
+    # Every member's three offset rows contain its own coordinates with an
+    # identity block; the anchor differences already added the anchor terms.
+    cursor = frame_rows
+    for member in constraint.get("members") or []:
+        try:
+            index = int(member[0])
+        except (IndexError, TypeError, ValueError):
+            return None
+        if not 0 <= index < point_count:
+            continue
+        if cursor + 3 > rows:
+            return None
+        for axis in range(3):
+            block[cursor + axis, 3 * index + axis] += 1.0
+        cursor += 3
+    return block
+
+
+def _constraint_dependency_points(constraint, segs, arcs, circles, point_count):
+    """The points a constraint's residuals can depend on.
+
+    Every integer in the constraint is treated as a possible reference, which
+    over-approximates point, segment, arc and circle references safely: a few
+    extra points only make the finite difference do a little more work, while
+    missing one would give a wrong Jacobian.  The ``value`` and vector fields
+    are numbers, not references, and are skipped so a large dimension does not
+    add unrelated points.
+    """
+    points = set()
+
+    def add_point(raw):
+        try:
+            point = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if 0 <= point < point_count:
+            points.add(point)
+
+    def add_reference(raw):
+        try:
+            reference = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if 0 <= reference < point_count:
+            points.add(reference)
+        if 0 <= reference < len(segs):
+            try:
+                start, end = segs[reference]
+            except (TypeError, ValueError):
+                pass
+            else:
+                add_point(start)
+                add_point(end)
+        if 0 <= reference < len(arcs):
+            try:
+                arc_points = arcs[reference]
+            except (TypeError, IndexError):
+                arc_points = ()
+            for point in arc_points:
+                add_point(point)
+        if 0 <= reference < len(circles):
+            try:
+                centre, rim = circles[reference][:2]
+            except (TypeError, ValueError, IndexError):
+                pass
+            else:
+                add_point(centre)
+                add_point(rim)
+
+    def scan(value, key=None):
+        if key in ("value", "normal", "reference"):
+            return
+        if isinstance(key, str) and key.startswith("_"):
+            return
+        if isinstance(value, bool) or value is None or isinstance(value, str):
+            return
+        if isinstance(value, (int, np.integer)):
+            add_reference(int(value))
+            return
+        if isinstance(value, (float, np.floating)):
+            number = float(value)
+            if math.isfinite(number) and number.is_integer():
+                add_reference(int(number))
+            return
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                scan(child, child_key)
+            return
+        if isinstance(value, (list, tuple, set)):
+            for child in value:
+                scan(child)
+
+    scan(constraint)
+    return points
+
+
+def _finite_difference_columns(
+    x,
+    size,
+    point_count,
+    segs,
+    constraints,
+    origin,
+    normal,
+    arcs,
+    circles,
+    free,
+    base_size,
+    owners=None,
+    pinned=None,
+    one_sided=False,
+    base_rows=None,
+):
+    """Difference columns of *constraints* for the variables they touch.
+
+    A perturbed point only reaches the constraints that name it, so each
+    column evaluates just those rows and puts them back in their place in the
+    full residual.  Pinned points are skipped: their Lock rows stay the exact
+    identity and only free coordinates move, which keeps the allowed motions
+    the same at a small part of the cost.
+    """
+    if not constraints or base_size == 0:
+        return np.zeros((base_size, size), dtype=float)
+    if owners is None or base_rows is None:
+        base_rows, owners = _evaluate(
+            x,
+            point_count,
+            segs,
+            constraints,
+            origin,
+            normal,
+            arcs,
+            circles,
+            free,
+        )
+    pinned = set(int(point) for point in (pinned or ()))
+    point_constraints = {}
+    for index, constraint in enumerate(constraints):
+        if not isinstance(constraint, dict):
+            continue
+        for point in _constraint_dependency_points(
+            constraint, segs, arcs, circles, point_count
+        ):
+            point_constraints.setdefault(int(point), []).append(index)
+    variables = set()
+    for point in point_constraints:
+        if point in pinned:
+            continue
+        variables.update((3 * point, 3 * point + 1, 3 * point + 2))
+    # A free circle normal lives after the point coordinates and can move a
+    # Tangent row; there are only a few of them, so keep them all.
+    if size > 3 * point_count:
+        variables.update(range(3 * point_count, size))
+    if not variables:
+        jacobian = np.zeros((base_size, size), dtype=float)
+    else:
+        jacobian = np.zeros((base_size, size), dtype=float)
+        owner_rows = {}
+        for row, owner in enumerate(owners):
+            owner_rows.setdefault(int(owner), []).append(row)
+        coincident = {
+            index
+            for index, constraint in enumerate(constraints)
+            if isinstance(constraint, dict)
+            and constraint.get("type") == "Coincident"
+        }
+        all_indices = list(range(len(constraints)))
+        for variable in sorted(variables):
+            step = _EPSILON * max(1.0, abs(float(x[variable])))
+            forward = x.copy()
+            forward[variable] += step
+            if not one_sided:
+                backward = x.copy()
+                backward[variable] -= step
+            if variable < 3 * point_count:
+                point = variable // 3
+                dependency = point_constraints.get(point, [])
+                if not dependency:
+                    continue
+                if coincident and any(
+                    isinstance(constraints[index], dict)
+                    and constraints[index].get("type")
+                    in ("Tangent", "PerpendicularJoint")
+                    for index in dependency
+                ):
+                    dependency = sorted(set(dependency) | coincident)
+            else:
+                dependency = all_indices
+            if len(dependency) == len(constraints):
+                plus, _ = _evaluate(
+                    forward,
+                    point_count,
+                    segs,
+                    constraints,
+                    origin,
+                    normal,
+                    arcs,
+                    circles,
+                    free,
+                )
+                if plus.size != base_size:
+                    continue
+                if one_sided:
+                    jacobian[:, variable] = (plus - base_rows) / step
+                    continue
+                minus, _ = _evaluate(
+                    backward,
+                    point_count,
+                    segs,
+                    constraints,
+                    origin,
+                    normal,
+                    arcs,
+                    circles,
+                    free,
+                )
+                if minus.size != base_size:
+                    continue
+                jacobian[:, variable] = (plus - minus) / (2.0 * step)
+                continue
+            subset = [constraints[index] for index in dependency]
+            plus_rows, plus_owners = _evaluate(
+                forward,
+                point_count,
+                segs,
+                subset,
+                origin,
+                normal,
+                arcs,
+                circles,
+                free,
+            )
+            plus_groups = {}
+            for row, owner in enumerate(plus_owners):
+                plus_groups.setdefault(int(owner), []).append(row)
+            minus_rows = None
+            minus_groups = {}
+            if not one_sided:
+                minus_rows, minus_owners = _evaluate(
+                    backward,
+                    point_count,
+                    segs,
+                    subset,
+                    origin,
+                    normal,
+                    arcs,
+                    circles,
+                    free,
+                )
+                for row, owner in enumerate(minus_owners):
+                    minus_groups.setdefault(int(owner), []).append(row)
+            valid = True
+            for local_index, original in enumerate(dependency):
+                target_rows = owner_rows.get(original, [])
+                plus_local = plus_groups.get(local_index, [])
+                if len(target_rows) != len(plus_local):
+                    valid = False
+                    break
+                if not one_sided and len(target_rows) != len(
+                    minus_groups.get(local_index, [])
+                ):
+                    valid = False
+                    break
+            if not valid:
+                continue
+            for local_index, original in enumerate(dependency):
+                target_rows = owner_rows.get(original, [])
+                if not target_rows:
+                    continue
+                plus_local = plus_groups.get(local_index, [])
+                if one_sided:
+                    jacobian[target_rows, variable] = (
+                        plus_rows[plus_local] - base_rows[target_rows]
+                    ) / step
+                else:
+                    minus_local = minus_groups.get(local_index, [])
+                    jacobian[target_rows, variable] = (
+                        plus_rows[plus_local] - minus_rows[minus_local]
+                    ) / (2.0 * step)
+    if pinned and owners is not None:
+        owner_rows = {}
+        for row, owner in enumerate(owners):
+            owner_rows.setdefault(int(owner), []).append(row)
+        for owner, row_indices in owner_rows.items():
+            if not 0 <= owner < len(constraints):
+                continue
+            constraint = constraints[owner]
+            if not isinstance(constraint, dict):
+                continue
+            if constraint.get("type") != "Lock":
+                continue
+            refs = list(constraint.get("refs") or [])
+            for position, row in enumerate(row_indices):
+                ref_index = position // 3
+                axis = position % 3
+                if ref_index >= len(refs):
+                    continue
+                try:
+                    point = int(refs[ref_index])
+                except (TypeError, ValueError):
+                    continue
+                if point in pinned and 0 <= point < point_count:
+                    jacobian[row, 3 * point + axis] = 1.0
+    return jacobian
+
+
 def _jacobian(
     x,
     point_count,
@@ -3092,33 +4890,139 @@ def _jacobian(
     arcs=(),
     circles=(),
     free=None,
+    pinned=None,
+    one_sided=False,
+    base=None,
+    owners=None,
 ):
-    """Central-difference Jacobian of the residual vector."""
+    """Jacobian of the residual vector, differences except rigid groups.
+
+    Central differences are the default.  ``one_sided`` uses only the forward
+    samples, which halves the cost of the drag guide's Jacobian; its line
+    search checks the real residual after every step.  A caller that already
+    evaluated *x* may pass ``base`` and ``owners`` from :func:`_evaluate`, so
+    the same residual is not computed twice for one solve step.
+    """
     free = free or {}
+    pinned = set(int(point) for point in (pinned or ()))
     size = x.size
-    base, owners = _evaluate(
-        x, point_count, segs, constraints, origin, normal, arcs, circles, free
-    )
-    columns = []
-    for variable in range(size):
-        step = _EPSILON * max(1.0, abs(float(x[variable])))
-        forward = x.copy()
-        forward[variable] += step
-        backward = x.copy()
-        backward[variable] -= step
-        plus, _ = _evaluate(
-            forward, point_count, segs, constraints, origin, normal, arcs, circles, free
+    if base is None or owners is None:
+        base, owners = _evaluate(
+            x, point_count, segs, constraints, origin, normal, arcs, circles, free
         )
-        minus, _ = _evaluate(
-            backward, point_count, segs, constraints, origin, normal, arcs, circles, free
+    if base.size == 0:
+        return np.zeros((0, size), dtype=float)
+
+    rigid_owners = {
+        index: []
+        for index, constraint in enumerate(constraints)
+        if constraint.get("type") == "RigidGroup"
+    }
+    if rigid_owners:
+        for row, owner in enumerate(owners):
+            if owner in rigid_owners:
+                rigid_owners[owner].append(row)
+        other_constraints = [
+            constraint
+            for constraint in constraints
+            if constraint.get("type") != "RigidGroup"
+        ]
+        other_rows = [
+            row
+            for row, owner in enumerate(owners)
+            if constraints[owner].get("type") != "RigidGroup"
+        ]
+        if other_constraints:
+            other_base, _other_owners = _evaluate(
+                x,
+                point_count,
+                segs,
+                other_constraints,
+                origin,
+                normal,
+                arcs,
+                circles,
+                free,
+            )
+        else:
+            other_base = np.zeros(0, dtype=float)
+        if other_base.size == len(other_rows):
+            blocks = {}
+            for owner, rows in rigid_owners.items():
+                if not rows:
+                    continue
+                block = _rigid_group_jacobian_rows(
+                    x,
+                    point_count,
+                    arcs,
+                    circles,
+                    free,
+                    constraints[owner],
+                )
+                if block is None or block.shape[0] != len(rows):
+                    blocks = None
+                    break
+                blocks[owner] = block
+        else:
+            blocks = None
+        if blocks is not None:
+            jacobian = np.zeros((base.size, size), dtype=float)
+            if other_rows:
+                jacobian[other_rows, :] = _finite_difference_columns(
+                    x,
+                    size,
+                    point_count,
+                    segs,
+                    other_constraints,
+                    origin,
+                    normal,
+                    arcs,
+                    circles,
+                    free,
+                    other_base.size,
+                    owners=_other_owners,
+                    pinned=pinned,
+                    one_sided=one_sided,
+                    base_rows=other_base,
+                )
+            for owner, block in blocks.items():
+                jacobian[rigid_owners[owner], :] = block
+        else:
+            jacobian = _finite_difference_columns(
+                x,
+                size,
+                point_count,
+                segs,
+                constraints,
+                origin,
+                normal,
+                arcs,
+                circles,
+                free,
+                base.size,
+                owners=owners,
+                pinned=pinned,
+                one_sided=one_sided,
+                base_rows=base,
+            )
+    else:
+        jacobian = _finite_difference_columns(
+            x,
+            size,
+            point_count,
+            segs,
+            constraints,
+            origin,
+            normal,
+            arcs,
+            circles,
+            free,
+            base.size,
+            owners=owners,
+            pinned=pinned,
+            one_sided=one_sided,
+            base_rows=base,
         )
-        if plus.size != base.size or minus.size != base.size:
-            columns.append(np.zeros(base.size))
-            continue
-        columns.append((plus - minus) / (2.0 * step))
-    if not columns:
-        return np.zeros((base.size, size))
-    jacobian = np.column_stack(columns)
 
     # A size changes very fast next to a nearly flat arc: the usual step is as
     # big as the bulge itself, so the two samples land on either side of the
@@ -3131,7 +5035,25 @@ def _jacobian(
         constraint = constraints[owner]
         if constraint.get("type") not in SIZE_CONSTRAINTS:
             continue
-        for variable in range(size):
+        # Only the coordinates this size row measures can change its value.
+        # Every other column already has its right difference from the pass
+        # above; redoing the whole state here cost one full arc reading per
+        # radius row and coordinate on every Jacobian.
+        variables = []
+        for point in sorted(
+            _constraint_dependency_points(
+                constraint, segs, arcs, circles, point_count
+            )
+        ):
+            if point in pinned:
+                continue
+            for axis in range(3):
+                variable = 3 * point + axis
+                if 0 <= variable < size:
+                    variables.append(variable)
+        if size > 3 * point_count:
+            variables.extend(range(3 * point_count, size))
+        for variable in variables:
             step = _EPSILON * max(1.0, abs(float(x[variable])))
             while step >= 1e-15:
                 forward = x.copy()
@@ -3154,6 +5076,29 @@ def _jacobian(
                     jacobian[row, variable] = (plus - minus) / (2.0 * step)
                     break
                 step *= 0.1
+
+    # A ClockAngle row turns the radial helper point about its mother point.
+    # The residual names both ends, so without this the least-norm step would
+    # also drag the mother point (and collapse the radial line); zeroing the
+    # mother's columns keeps the mother where it is and turns only the helper.
+    for row, owner in enumerate(owners):
+        if not 0 <= owner < len(constraints):
+            continue
+        constraint = constraints[owner]
+        if constraint.get("type") != "ClockAngle":
+            continue
+        refs = list(constraint.get("refs") or [])
+        if len(refs) != 1:
+            continue
+        try:
+            segment = segs[int(refs[0])]
+            mother = int(segment[0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        for offset in range(3):
+            column = 3 * mother + offset
+            if 0 <= column < jacobian.shape[1]:
+                jacobian[row, column] = 0.0
     return jacobian
 
 
@@ -3162,6 +5107,13 @@ def _jacobian(
 #: constraints do not hold, while a real constraint moves the geometry by order
 #: one, so 1e-6 keeps the two apart.
 _RANK_TOLERANCE = 1e-6
+
+
+def _singular_rank(singular):
+    """How many singular values *singular* hold a direction."""
+    if not singular.size:
+        return 0
+    return int(np.sum(singular > _RANK_TOLERANCE * float(singular[0])))
 
 
 def _matrix_rank(matrix):
@@ -3179,9 +5131,110 @@ def _matrix_rank(matrix):
         singular = np.linalg.svd(matrix, compute_uv=False)
     except np.linalg.LinAlgError:  # pragma: no cover - defensive
         return 0
-    if not singular.size:
-        return 0
-    return int(np.sum(singular > _RANK_TOLERANCE * float(singular[0])))
+    return _singular_rank(singular)
+
+
+def _rigid_reduction(point_count, size, constraints, free=None):
+    """A reduced variable map for solving rigid groups, or ``None``.
+
+    Every member of a rigid group is an affine combination of the group's
+    anchor points.  Solving in anchor coordinates instead of all point
+    coordinates gives the same rigid-body degrees of freedom and the same
+    constraint manifold, with a Jacobian that is a few columns wide per group
+    instead of one column per point.  This is what keeps a large group from
+    costing a dense least-squares solve over all of its points.  ``None``
+    leaves the full-coordinate solver in charge for a malformed row.
+    """
+    groups = [
+        constraint
+        for constraint in constraints
+        if constraint.get("type") == "RigidGroup"
+    ]
+    if not groups:
+        return None
+    member_links = {}
+    for constraint in groups:
+        try:
+            dimension = int(constraint.get("dimension", -1))
+            anchors = [int(index) for index in constraint.get("anchors") or []]
+        except (TypeError, ValueError):
+            return None
+        if dimension not in (0, 1, 2, 3):
+            return None
+        anchor_count = dimension + 1
+        if len(anchors) < anchor_count:
+            return None
+        anchors = anchors[:anchor_count]
+        if any(not 0 <= index < point_count for index in anchors):
+            return None
+        if len(set(anchors)) != len(anchors):
+            return None
+        for member in constraint.get("members") or []:
+            try:
+                index = int(member[0])
+            except (IndexError, TypeError, ValueError):
+                return None
+            if not 0 <= index < point_count:
+                continue
+            if index in anchors or index in member_links:
+                return None
+            raw = list(member[1] or [])
+            coefficients = []
+            for depth in range(dimension):
+                try:
+                    coefficients.append(
+                        float(raw[depth]) if len(raw) > depth else 0.0
+                    )
+                except (TypeError, ValueError):
+                    return None
+            links = [(anchors[0], 1.0 - sum(coefficients))]
+            for depth, coefficient in enumerate(coefficients):
+                links.append((anchors[depth + 1], coefficient))
+            member_links[index] = links
+    identity_points = [
+        index for index in range(point_count) if index not in member_links
+    ]
+    column_of = {
+        point: 3 * position for position, point in enumerate(identity_points)
+    }
+    free_count = max(0, size - 3 * point_count)
+    reduced_size = 3 * len(identity_points) + free_count
+    if reduced_size >= size:
+        return None
+    matrix = np.zeros((size, reduced_size), dtype=float)
+    for point, column in column_of.items():
+        base = 3 * point
+        for axis in range(3):
+            matrix[base + axis, column + axis] = 1.0
+    for offset in range(free_count):
+        matrix[3 * point_count + offset, 3 * len(identity_points) + offset] = 1.0
+    for point, links in member_links.items():
+        base = 3 * point
+        for anchor, coefficient in links:
+            column = column_of.get(anchor)
+            if column is None:
+                return None
+            for axis in range(3):
+                matrix[base + axis, column + axis] += coefficient
+    return matrix, reduced_size
+
+
+def _rigid_reduction_holds(x, reduction):
+    """Whether *x* still lies in the rigid-motion space of *reduction*.
+
+    The openers move individual points to start a solve from a better shape.
+    That can pull a rigid group apart, and a reduced step can only move every
+    member rigidly, so it could never repair the group rows.  When this is
+    false the solve falls back to the full coordinates for that solve.
+    """
+    matrix, _reduced_size = reduction
+    try:
+        reduced = np.linalg.lstsq(matrix, x, rcond=None)[0]
+        rebuilt = matrix @ reduced
+    except np.linalg.LinAlgError:  # pragma: no cover - defensive
+        return False
+    scale = max(1.0, float(np.max(np.abs(x)))) if x.size else 1.0
+    return float(np.max(np.abs(rebuilt - x))) <= 1e-9 * scale
 
 
 def _degrees_of_freedom(
@@ -3194,6 +5247,8 @@ def _degrees_of_freedom(
     arcs=(),
     circles=(),
     free=None,
+    reduction=None,
+    pinned=None,
 ):
     """Coordinates still free at *x*: what the constraints do not hold in place.
 
@@ -3210,12 +5265,25 @@ def _degrees_of_freedom(
     free = free or {}
     if x.size == 0:
         return 0
+    columns = x.size
     jacobian = _jacobian(
-        x, point_count, segs, constraints, origin, normal, arcs, circles, free
+        x,
+        point_count,
+        segs,
+        constraints,
+        origin,
+        normal,
+        arcs,
+        circles,
+        free,
+        pinned=pinned,
     )
+    if reduction is not None:
+        matrix, columns = reduction
+        jacobian = jacobian @ matrix
     if jacobian.size == 0 or not jacobian.shape[0]:
-        return int(max(0, x.size - len(free)))
-    return int(max(0, x.size - _matrix_rank(jacobian) - len(free)))
+        return int(max(0, columns - len(free)))
+    return int(max(0, columns - _matrix_rank(jacobian) - len(free)))
 
 
 def _solver_state(
@@ -3279,6 +5347,140 @@ def _constraint_rows(
     return jacobian, owners
 
 
+def fixed_points(
+    points,
+    segments,
+    constraints,
+    plane_origin=(0.0, 0.0, 0.0),
+    plane_normal=(0.0, 0.0, 1.0),
+    arcs=(),
+    circles=(),
+):
+    """Indices of the points the constraints hold completely in place.
+
+    Every direction the constraints leave free is a null-space direction of
+    the constraint Jacobian.  A point is fixed when none of those directions
+    moves any of its three coordinates, so dragging it could only make the
+    solver put it back.  The rank cutoff is the same one the DoF count uses
+    (:data:`_RANK_TOLERANCE`), and a sketch with no constraint rows fixes
+    nothing.
+    """
+    pts = all_points(points)
+    count = len(pts)
+    if count == 0 or not constraints:
+        return set()
+    segs, arcs, circles, origin, normal, free, x = _solver_state(
+        pts, segments, constraints, plane_origin, plane_normal, arcs, circles
+    )
+    if x.size == 0:
+        return set()
+    reduction = _rigid_reduction(count, x.size, constraints, free)
+    jacobian = _jacobian(
+        x, count, segs, constraints, origin, normal, arcs, circles, free
+    )
+    if jacobian.size == 0 or not jacobian.shape[0]:
+        return set()
+    if reduction is not None:
+        matrix, reduced_size = reduction
+        reduced_jacobian = jacobian @ matrix
+        try:
+            _left, singular, vt = np.linalg.svd(
+                reduced_jacobian, full_matrices=True
+            )
+        except np.linalg.LinAlgError:  # pragma: no cover - defensive
+            return set()
+        if not singular.size:
+            return set()
+        rank = _singular_rank(singular)
+        if rank >= reduced_size:
+            return set(range(count))
+        null_basis = vt[rank:].T
+        full_null = matrix @ null_basis
+        point_null = full_null[: 3 * count, :]
+        if not point_null.size:
+            return set(range(count))
+        try:
+            point_null, _triangular = np.linalg.qr(point_null, mode="reduced")
+        except np.linalg.LinAlgError:  # pragma: no cover - defensive
+            return set()
+        moved = np.sum(point_null ** 2, axis=1)
+        fixed = set()
+        for index in range(count):
+            column = 3 * index
+            if float(np.max(moved[column : column + 3])) <= _RANK_TOLERANCE ** 2:
+                fixed.add(index)
+        return fixed
+    try:
+        _left, singular, vt = np.linalg.svd(jacobian, full_matrices=False)
+    except np.linalg.LinAlgError:  # pragma: no cover - defensive
+        return set()
+    if not singular.size:
+        return set()
+    rank = _singular_rank(singular)
+    # The rows of vt that the constraints hold span their row space.  A point
+    # coordinate is held when its unit vector lies wholly in that space, so
+    # the part of it the null space can still move is zero.
+    held = (
+        np.sum(vt[:rank] ** 2, axis=0)
+        if rank
+        else np.zeros(x.size, dtype=float)
+    )
+    fixed = set()
+    for index in range(count):
+        column = 3 * index
+        if float(np.max(1.0 - held[column : column + 3])) <= _RANK_TOLERANCE ** 2:
+            fixed.add(index)
+    return fixed
+
+
+#: How many nearby placements a redundancy check reads before it trusts a
+#: locally dependent row.  A row can look dependent at one placement only
+#: because the geometry is degenerate there, such as two points lined up along
+#: a direction the other rows already hold; a nearby generic placement shows
+#: the direction the row really adds.
+_REDUNDANCY_PROBES = 2
+
+
+def _probe_points(points, trial):
+    """A nearby generic copy of *points* for checking a local dependency."""
+    pts = all_points(points)
+    if pts.size == 0:
+        return pts
+    span = float(np.max(np.ptp(pts, axis=0))) if pts.shape[0] > 1 else 0.0
+    magnitude = float(np.max(np.abs(pts)))
+    scale = max(span, 1e-3 * magnitude, 1.0)
+    amplitude = 1e-3 * scale
+    state = (0x9E3779B9 + 0x85EBCA6B * (trial + 1)) & 0xFFFFFFFF
+    offsets = np.empty(pts.size, dtype=float)
+    for position in range(pts.size):
+        state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+        offsets[position] = (state / 2147483647.5 - 1.0) * amplitude
+    return pts + offsets.reshape(pts.shape)
+
+
+def _adds_no_rank(jacobian, owners, index, earlier_only=False):
+    """Whether constraint *index* adds no rank to its baseline rows."""
+    rows = [row for row, owner in enumerate(owners) if owner == index]
+    active = [
+        row
+        for row in rows
+        if float(np.linalg.norm(jacobian[row])) > _RANK_TOLERANCE
+    ]
+    if not active:
+        # Every row here has no slope: the constraint names a fault, not a
+        # repeat.
+        return False
+    if earlier_only:
+        baseline = [row for row, owner in enumerate(owners) if owner < index]
+    else:
+        baseline = [row for row, owner in enumerate(owners) if owner != index]
+    if not baseline:
+        return False
+    return _matrix_rank(jacobian[baseline + active]) <= _matrix_rank(
+        jacobian[baseline]
+    )
+
+
 def constraint_adds_nothing(
     points,
     segments,
@@ -3298,6 +5500,11 @@ def constraint_adds_nothing(
     the rows that have a slope: a row that is always zero, like the run along
     the axis a point-on-axis row holds, adds no direction and must not hide
     that its constraint repeats one.
+
+    A row that looks dependent at the current placement is checked again at a
+    few nearby generic placements.  Two points lined up along a direction the
+    other rows already hold can make a real measurement look dependent there;
+    the nearby placements show the direction it adds, so it is not dropped.
     """
     if not 0 <= index < len(constraints):
         return False
@@ -3306,21 +5513,18 @@ def constraint_adds_nothing(
     )
     if jacobian is None:
         return False
-    rows = [row for row, owner in enumerate(owners) if owner == index]
-    if not rows:
+    if not _adds_no_rank(jacobian, owners, index):
         return False
-    active = [
-        row
-        for row in rows
-        if float(np.linalg.norm(jacobian[row])) > _RANK_TOLERANCE
-    ]
-    if not active:
-        # Every row here has no slope: the constraint names a fault, not a
-        # repeat.
-        return False
-    return _matrix_rank(jacobian) <= _matrix_rank(
-        np.delete(jacobian, active, axis=0)
-    )
+    for trial in range(_REDUNDANCY_PROBES):
+        probe = _probe_points(points, trial)
+        probe_jacobian, probe_owners = _constraint_rows(
+            probe, segments, constraints, plane_origin, plane_normal, arcs, circles
+        )
+        if probe_jacobian is None:
+            continue
+        if not _adds_no_rank(probe_jacobian, probe_owners, index):
+            return False
+    return True
 
 
 def redundant_constraints(
@@ -3347,35 +5551,31 @@ def redundant_constraints(
     the row that names the fault.  A row that is always zero, such as the run
     along the axis a point-on-axis row holds, carries no direction either; it
     is left out of its constraint's reading, so an axis row a Lock already
-    holds is still seen as the repeat it is.
+    holds is still seen as the repeat it is.  A dependency that appears only
+    at a degenerate placement is checked again at nearby generic placements,
+    so a real measurement is not dropped there either.
     """
     jacobian, owners = _constraint_rows(
         points, segments, constraints, plane_origin, plane_normal, arcs, circles
     )
     if jacobian is None:
         return []
-    rows_of = {}
-    for row, owner in enumerate(owners):
-        rows_of.setdefault(int(owner), []).append(row)
-    kept = []
-    held = 0
+    probes = []
+    for trial in range(_REDUNDANCY_PROBES):
+        probe = _probe_points(points, trial)
+        probe_jacobian, probe_owners = _constraint_rows(
+            probe, segments, constraints, plane_origin, plane_normal, arcs, circles
+        )
+        if probe_jacobian is not None:
+            probes.append((probe_jacobian, probe_owners))
     repeated = []
-    for owner in sorted(rows_of):
-        rows = rows_of[owner]
-        active = [
-            row
-            for row in rows
-            if float(np.linalg.norm(jacobian[row])) > _RANK_TOLERANCE
-        ]
-        if not active:
-            # Every row has no slope here: the constraint names a fault, not a
-            # repeat.
+    for owner in sorted(set(int(owner) for owner in owners)):
+        if not _adds_no_rank(jacobian, owners, owner, earlier_only=True):
             continue
-        rank = _matrix_rank(jacobian[kept + active])
-        if rank > held:
-            kept = kept + active
-            held = rank
-        else:
+        if all(
+            _adds_no_rank(probe_jacobian, probe_owners, owner, earlier_only=True)
+            for probe_jacobian, probe_owners in probes
+        ):
             repeated.append(owner)
     return repeated
 
@@ -3425,6 +5625,8 @@ def _solve_once(
         pts, segments, constraints, plane_origin, plane_normal, arcs, circles
     )
     point_count = len(pts)
+    reduction = _rigid_reduction(point_count, x.size, constraints, free)
+    reduction_start = x.copy() if reduction is not None else None
 
     def point_part(state):
         return _state_points(state, point_count)
@@ -3455,6 +5657,7 @@ def _solve_once(
             "PerpendicularJoint",
             "PerpendicularPlane",
             "ParallelPlane",
+            "ClockAngle",
         )
         + NORMAL_CONSTRAINTS
         for constraint in constraints
@@ -3464,6 +5667,12 @@ def _solve_once(
     )
     before_nudge = x.copy()
     if opens:
+        x = with_points(
+            x,
+            _open_clock_angles(
+                point_part(x), segs, arcs, circles, constraints, pinned
+            ),
+        )
         x = with_points(
             x,
             _open_straight_joints(
@@ -3478,6 +5687,12 @@ def _solve_once(
             x,
             _open_remote_tangents(
                 point_part(x), segs, arcs, circles, constraints, pinned
+            ),
+        )
+        x = with_points(
+            x,
+            _open_tangent_chains(
+                point_part(x), segs, arcs, constraints, pinned
             ),
         )
         x = with_points(
@@ -3502,10 +5717,22 @@ def _solve_once(
             x,
             _open_normal_arcs(point_part(x), arcs, circles, constraints, pinned),
         )
+        x = _open_normal_circles(
+            x, point_count, arcs, circles, constraints, free, pinned
+        )
     if sized:
         x = with_points(
             x, _open_remote_sizes(point_part(x), arcs, constraints, pinned)
         )
+        if reduction is not None:
+            if not reduction_start.shape == x.shape or not np.array_equal(
+                x, reduction_start
+            ):
+                if not _rigid_reduction_holds(x, reduction):
+                    reduction = None
+    elif reduction is not None and not np.array_equal(x, reduction_start):
+        if not _rigid_reduction_holds(x, reduction):
+            reduction = None
     # The constraints may only move the geometry so far: a step is bounded by the
     # sketch's own size, and so is the whole solve, so a set of angles that
     # cannot all hold stops and reports the conflict instead of dragging the
@@ -3521,7 +5748,7 @@ def _solve_once(
 
     for iteration in range(max_iterations):
         iterations = iteration + 1
-        residual, _ = _evaluate(
+        residual, residual_owners = _evaluate(
             x, point_count, segs, constraints, origin, normal, arcs, circles, free
         )
         norm = float(np.linalg.norm(residual))
@@ -3543,8 +5770,21 @@ def _solve_once(
             break
 
         jac = _jacobian(
-            x, point_count, segs, constraints, origin, normal, arcs, circles, free
+            x,
+            point_count,
+            segs,
+            constraints,
+            origin,
+            normal,
+            arcs,
+            circles,
+            free,
+            pinned=pinned,
+            base=residual,
+            owners=residual_owners,
         )
+        if reduction is not None:
+            jac = jac @ reduction[0]
         if jac.size == 0:
             break
 
@@ -3562,6 +5802,8 @@ def _solve_once(
             delta = np.linalg.lstsq(jac, -residual, rcond=cutoff)[0]
         except np.linalg.LinAlgError:
             break
+        if reduction is not None:
+            delta = reduction[0] @ delta
         step = float(np.linalg.norm(delta))
         if step > _STEP_LIMIT * scale:
             delta = delta * (_STEP_LIMIT * scale / step)
@@ -3644,6 +5886,9 @@ def _solve_once(
                     # step when the turn makes another constraint worse.
                     if float(np.linalg.norm(turned_residual)) <= candidate_norm + (
                         1e-9 * max(1.0, candidate_norm)
+                    ) and (
+                        reduction is None
+                        or _rigid_reduction_holds(turned, reduction)
                     ):
                         candidate = turned
                 x = candidate
@@ -3716,6 +5961,8 @@ def _solve_once(
             arcs,
             circles,
             free,
+            reduction=reduction,
+            pinned=pinned,
         ),
     )
     return report
@@ -3835,6 +6082,36 @@ def _angle_branch_starts(points, segments, constraints, report):
     return starts
 
 
+def _prepared_tangent_constraints(segs, arcs, constraints):
+    """Copies of Tangent rows with their joint or remote pair found once.
+
+    Every residual evaluation and finite-difference sample reads a Tangent
+    the same way: a remote pair with a circle, or the two elements and corner
+    of a joint.  Finding that on each call scans the whole constraint list, so
+    the solve marks the answer on a private copy of the row and evaluation
+    uses it directly.  Other rows pass through unchanged.
+    """
+    prepared = []
+    for constraint in constraints:
+        if (
+            not isinstance(constraint, dict)
+            or constraint.get("type") != "Tangent"
+            or "_remote" in constraint
+        ):
+            prepared.append(constraint)
+            continue
+        row = dict(constraint)
+        remote = _tangent_remote_pair(row)
+        row["_remote"] = remote
+        row["_joint"] = (
+            None
+            if remote is not None
+            else _tangent_pair(segs, arcs, constraints, row)
+        )
+        prepared.append(row)
+    return prepared
+
+
 def solve(
     points,
     segments,
@@ -3854,6 +6131,11 @@ def solve(
     when none does, the first report stands, so a real conflict still shows the
     user's geometry and the same rows as before.
     """
+    constraints = _prepared_tangent_constraints(
+        segments_of(segments),
+        [tuple(int(index) for index in triple) for triple in arcs or ()],
+        constraints,
+    )
     first = _solve_once(
         points,
         segments,
@@ -3867,6 +6149,7 @@ def solve(
     )
     if first.get("ok") or not first.get("problems"):
         return first
+
     for start in _angle_branch_starts(points, segments, constraints, first):
         attempt = _solve_once(
             start,
@@ -3882,3 +6165,725 @@ def solve(
         if attempt.get("ok"):
             return attempt
     return first
+
+
+#: Relative singular-value cutoff when the guide target picks a motion along
+#: the constraint manifold.  A direction that moves the grabbed point by less
+#: than a hundredth of the best one cannot help the drag, and using it would
+#: only inflate the step into a near-singular twist.
+_GUIDE_TARGET_CUTOFF = 3e-3
+#: Fraction of the sketch size one guided drag step may move a point.
+_GUIDE_STEP_FRACTION = 0.5
+#: Hard-constraint residual within which a guided step counts as feasible.
+_GUIDE_FEASIBLE = 1e-7
+#: Most the other points may move in one direct step for one unit of target
+#: trial shift.
+_GUIDE_OTHER_RATIO = 2.0
+#: During a live drag the grabbed point may rest within this fraction of the
+#: movement requested at the start of the call from the cursor.  It is far
+#: below one screen pixel, and it does not depend on the sketch's distance from
+#: the origin or on an unrelated large dimension.
+_GUIDE_LIVE_TARGET = 3e-3
+#: Absolute slack in model units, used only when it is smaller than a quarter
+#: of the requested movement.  It stops tiny corrections from paying for a
+#: polish the cursor cannot show.
+_GUIDE_LIVE_FLOOR = 0.02
+#: Fraction of the sketch size a direct guide step may move the target points.
+#: A small cap stops a resisted point from throwing the rest of the chain far
+#: while its target stays behind.
+_GUIDE_DIRECT_STEP = 0.01
+#: Direct passes per live event and per release, so an unreachable target ends
+#: quickly instead of polishing up to the full iteration budget.
+_GUIDE_DIRECT_LIVE_ITERATIONS = 3
+_GUIDE_DIRECT_RELEASE_ITERATIONS = 8
+#: An arc flatter than this sine may bend through flat without a fold.
+_GUIDE_FLAT_SINE = 0.05
+
+
+def _guide_twist(points, displacement):
+    """Fit a rigid twist ``(center, omega, v)`` to point displacements."""
+    p = np.asarray(points, dtype=float)
+    d = np.asarray(displacement, dtype=float)
+    if p.size == 0:
+        return None
+    center = p.mean(axis=0)
+    rel = p - center
+    count = p.shape[0]
+    a = np.zeros((3 * count, 6), dtype=float)
+    omega_block = a[:, :3].reshape(count, 3, 3)
+    rx, ry, rz = rel[:, 0], rel[:, 1], rel[:, 2]
+    omega_block[:, 0, 1] = rz
+    omega_block[:, 0, 2] = -ry
+    omega_block[:, 1, 0] = -rz
+    omega_block[:, 1, 2] = rx
+    omega_block[:, 2, 0] = ry
+    omega_block[:, 2, 1] = -rx
+    a[:, 3:] = np.tile(np.eye(3, dtype=float), (count, 1))
+    try:
+        solution = np.linalg.lstsq(a, d.ravel(), rcond=None)[0]
+    except np.linalg.LinAlgError:  # pragma: no cover - defensive
+        return None
+    return center, solution[:3], solution[3:]
+
+
+def _guide_rotate_points(points, center, omega, v):
+    """Apply the finite rigid motion of a twist to *points*."""
+    pts = np.asarray(points, dtype=float)
+    theta = float(np.linalg.norm(omega))
+    if theta < 1e-12:
+        return pts + v
+    axis = omega / theta
+    along = float(np.dot(v, axis))
+    perpendicular = v - along * axis
+    pivot = np.asarray(center, dtype=float) + np.cross(omega, perpendicular) / (
+        theta * theta
+    )
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    rel = pts - pivot
+    rotated = (
+        rel * cos_t
+        + np.cross(axis, rel) * sin_t
+        + np.outer(rel @ axis, axis) * (1.0 - cos_t)
+    )
+    return rotated + pivot + along * axis
+
+
+def _guide_rotate_vector(vector, omega):
+    """Turn a direction vector by the rotational part of a twist."""
+    raw = np.asarray(vector, dtype=float)
+    theta = float(np.linalg.norm(omega))
+    if theta < 1e-12:
+        return raw.copy()
+    axis = omega / theta
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    return (
+        raw * cos_t
+        + np.cross(axis, raw) * sin_t
+        + axis * float(np.dot(raw, axis)) * (1.0 - cos_t)
+    )
+
+
+def guide(
+    points,
+    segments,
+    constraints,
+    targets,
+    plane_origin=(0.0, 0.0, 0.0),
+    plane_normal=(0.0, 0.0, 1.0),
+    max_iterations=40,
+    tolerance=TOLERANCE,
+    arcs=(),
+    circles=(),
+    compute_dof=True,
+    live=False,
+    reference_points=None,
+):
+    """Solve a drag toward *targets*, staying on the constraints.
+
+    Unlike :func:`solve`, which moves the geometry the least amount needed to
+    satisfy the rows, this moves it as near the cursor targets as the rows
+    allow.  A plain translation of the whole rigid group is cancelled by a
+    Lock or Distance row, so the ordinary solver barely turns the group when
+    one point is held.  Here a tangent step along the constraint manifold
+    asks for the best motion of the rigid groups toward the grabbed point,
+    retracts each group rigidly, and projects back onto the hard rows.  Every
+    step is checked against the hard constraints, so a failed step leaves the
+    last feasible shape in place.
+
+    *targets* maps point index to its wanted ``(x, y, z)`` position.
+    """
+    pts = all_points(points)
+    report = {
+        "points": [tuple(float(c) for c in row) for row in pts],
+        "ok": True,
+        "residual": 0.0,
+        "max_residual": 0.0,
+        "problems": [],
+        "broken": [],
+        "iterations": 0,
+        "dof": int(pts.size),
+    }
+    point_count = len(pts)
+    if point_count == 0 or not constraints:
+        return report
+
+    segs, arcs, circles, origin, normal, free, x = _solver_state(
+        pts, segments, constraints, plane_origin, plane_normal, arcs, circles
+    )
+    reduction = _rigid_reduction(point_count, x.size, constraints, free)
+    if reduction is None:
+        # A group whose points are all anchors (a two-point line, a three-point
+        # triangle, a circle) needs no member columns, so the reduction has
+        # nothing to drop.  Work in full coordinates; the group twist still
+        # keeps those points rigid.  A sketch with no hidden group at all also
+        # lands here, and the same projected step follows its free points.
+        matrix = np.eye(x.size, dtype=float)
+        reduced_size = x.size
+    else:
+        matrix, reduced_size = reduction
+
+    # Groups apply their twist to every member, including the anchors.  The
+    # reduced coordinates hold the anchors and the ungrouped points; a twist
+    # keeps the group rows exact without rebuilding them each iteration.
+    groups = []
+    grouped_points = set()
+    member_points = set()
+    for constraint in constraints:
+        if constraint.get("type") != "RigidGroup":
+            continue
+        try:
+            anchors = [int(value) for value in constraint.get("anchors") or []]
+            members = [int(row[0]) for row in constraint.get("members") or []]
+        except (IndexError, TypeError, ValueError):
+            continue
+        ids = sorted(
+            {index for index in anchors + members if 0 <= index < point_count}
+        )
+        if not ids:
+            continue
+        offsets = []
+        for row in constraint.get("normals") or []:
+            try:
+                circle_index = int(row.get("circle"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            offset = free.get(circle_index)
+            if offset is not None and offset not in offsets:
+                offsets.append(offset)
+        groups.append((ids, offsets))
+        grouped_points.update(ids)
+        member_points.update(
+            index for index in members if 0 <= index < point_count
+        )
+    if reduction is None:
+        member_points = set()
+    identity_points = [
+        index for index in range(point_count) if index not in member_points
+    ]
+    ungrouped_points = [
+        index for index in identity_points if index not in grouped_points
+    ]
+
+    # Member rows are affine combinations of the anchors, so they are zero
+    # for every state the reduction can make.  Only the frame rows (and any
+    # circle normal rows) add equations in reduced coordinates; removing the
+    # member rows keeps the Jacobian small even for a large group.
+    frame_constraints = []
+    for constraint in constraints:
+        if constraint.get("type") == "RigidGroup":
+            frame = dict(constraint)
+            frame["members"] = []
+            frame_constraints.append(frame)
+        else:
+            frame_constraints.append(constraint)
+    pinned = set() if groups else locked_points(frame_constraints)
+    frame_constraints = _prepared_tangent_constraints(
+        segs, arcs, frame_constraints
+    )
+
+    target_rows = []
+    target_values = []
+    target_entries = []
+    for index in sorted(targets):
+        if not 0 <= index < point_count:
+            continue
+        target = targets[index]
+        target_entries.append(
+            (index, tuple(float(target[axis]) for axis in range(3)))
+        )
+        for axis in range(3):
+            target_rows.append(3 * index + axis)
+            target_values.append(float(target[axis]))
+    target_values = np.asarray(target_values, dtype=float)
+    target_row_set = set(target_rows)
+    other_rows = [
+        row
+        for row in range(3 * point_count)
+        if row not in target_row_set
+    ]
+    other_point_indices = sorted({int(row) // 3 for row in other_rows})
+
+    def largest_point_move(displacement, indices):
+        if not indices:
+            return 0.0
+        rows = np.asarray(displacement).reshape(-1, 3)[indices]
+        return float(np.max(np.linalg.norm(rows, axis=1)))
+
+    y = np.zeros(reduced_size, dtype=float)
+    for position, index in enumerate(identity_points):
+        y[3 * position : 3 * position + 3] = x[3 * index : 3 * index + 3]
+    free_start = 3 * len(identity_points)
+    if x.size > 3 * point_count:
+        y[free_start:] = x[3 * point_count :]
+
+    scale = _solve_scale(pts, constraints, origin)
+    if target_rows:
+        g_rows = matrix[target_rows, :]
+    else:
+        g_rows = np.zeros((0, reduced_size), dtype=float)
+    other_ratio = _GUIDE_OTHER_RATIO
+    target_value_vector = target_values
+
+    def hard_evaluate(state_y):
+        state_x = matrix @ state_y
+        rows, _owners = _evaluate(
+            state_x,
+            point_count,
+            segs,
+            frame_constraints,
+            origin,
+            normal,
+            arcs,
+            circles,
+            free,
+        )
+        return rows, float(np.linalg.norm(rows))
+
+    def guide_vector(state_y):
+        if not target_rows:
+            return np.zeros(0, dtype=float)
+        return g_rows @ state_y - target_value_vector
+
+    def jacobian_reduced(state_y):
+        state_x = matrix @ state_y
+        jacobian = _jacobian(
+            state_x,
+            point_count,
+            segs,
+            frame_constraints,
+            origin,
+            normal,
+            arcs,
+            circles,
+            free,
+            pinned=pinned,
+            one_sided=True,
+        )
+        if jacobian.size == 0:
+            return np.zeros((0, reduced_size), dtype=float)
+        return jacobian @ matrix
+
+    def retract(state_y, delta_y):
+        state_x = matrix @ state_y
+        full_delta = matrix @ delta_y
+        points_now = state_x[: 3 * point_count].reshape(-1, 3)
+        point_delta = full_delta[: 3 * point_count].reshape(-1, 3)
+        new_points = points_now.copy()
+        normal_updates = {}
+        for ids, offsets in groups:
+            twist = _guide_twist(points_now[ids], point_delta[ids])
+            if twist is None:
+                new_points[ids] = points_now[ids] + point_delta[ids]
+                continue
+            center, omega, v = twist
+            new_points[ids] = _guide_rotate_points(
+                points_now[ids], center, omega, v
+            )
+            for offset in offsets:
+                start = 3 * point_count + offset
+                normal_updates[offset] = _guide_rotate_vector(
+                    state_x[start : start + 3], omega
+                )
+        for index in ungrouped_points:
+            new_points[index] = points_now[index] + point_delta[index]
+        result = np.empty_like(state_y)
+        for position, index in enumerate(identity_points):
+            result[3 * position : 3 * position + 3] = new_points[index]
+        if state_y.size > free_start:
+            result[free_start:] = (
+                state_y[free_start:] + full_delta[3 * point_count :]
+            )
+            for offset, rotated in normal_updates.items():
+                start = free_start + offset
+                result[start : start + 3] = rotated
+        return result
+
+    def project_hard(start_y, max_steps=12, initial_jacobian=None, max_move=None):
+        current = start_y.copy()
+        residual, norm = hard_evaluate(current)
+        steps = 0
+        jacobian = initial_jacobian
+        fresh_failed = initial_jacobian is None
+        anchor_points = None
+        if max_move is not None:
+            anchor_x = matrix @ start_y
+            anchor_points = anchor_x[: 3 * point_count]
+        while norm > max(tolerance, _GUIDE_FEASIBLE) and steps < max_steps:
+            steps += 1
+            if jacobian is None:
+                jacobian = jacobian_reduced(current)
+            if not jacobian.shape[0] or not jacobian.shape[1]:
+                break
+            try:
+                delta = np.linalg.lstsq(
+                    jacobian, -residual, rcond=_NULL_SPACE
+                )[0]
+            except np.linalg.LinAlgError:  # pragma: no cover - defensive
+                break
+            accepted = False
+            alpha = 1.0
+            for _attempt in range(10):
+                candidate = retract(current, delta * alpha)
+                if max_move is not None:
+                    candidate_x = matrix @ candidate
+                    moved = float(
+                        np.linalg.norm(
+                            candidate_x[: 3 * point_count] - anchor_points
+                        )
+                    )
+                    if moved > max_move:
+                        alpha *= 0.5
+                        continue
+                candidate_residual, candidate_norm = hard_evaluate(candidate)
+                if candidate_norm < norm:
+                    current = candidate
+                    residual = candidate_residual
+                    norm = candidate_norm
+                    accepted = True
+                    fresh_failed = False
+                    break
+                alpha *= 0.5
+            if accepted:
+                continue
+            # Keep the same Jacobian while it keeps lowering the residual, and
+            # rebuild it once when it stalls.  A projection trial that has to
+            # rebuild for every Newton step costs more than the drag step it
+            # repairs; the line search still refuses a step that goes astray.
+            if fresh_failed:
+                break
+            fresh_failed = True
+            jacobian = None
+        return current, norm, steps
+
+    projected, initial_hard, _steps = project_hard(y, max_steps=20)
+    if initial_hard <= _GUIDE_FEASIBLE:
+        y = projected
+    else:
+        # The constraints cannot be met even after moving toward the current
+        # targets' start.  Report the geometry as it is; core.solve writes no
+        # points for a failed solve.
+        y = np.zeros(reduced_size, dtype=float)
+        for position, index in enumerate(identity_points):
+            y[3 * position : 3 * position + 3] = x[3 * index : 3 * index + 3]
+        if x.size > 3 * point_count:
+            y[free_start:] = x[3 * point_count :]
+
+    initial_guide = (
+        float(np.linalg.norm(guide_vector(y))) if target_rows else 0.0
+    )
+    best_y = y.copy()
+    best_guide = initial_guide if initial_hard <= _GUIDE_FEASIBLE else math.inf
+    iterations = 0
+    guide_tolerance = (-1.0)
+    if live:
+        # Slack is a small part of this cursor movement, with a floor well
+        # below a screen pixel.  The floor stops tiny corrections from paying
+        # for a polish the cursor cannot show, while a tiny movement still
+        # keeps at least three quarters of its way.
+        guide_tolerance = max(
+            _GUIDE_LIVE_TARGET * initial_guide,
+            min(_GUIDE_LIVE_FLOOR, 0.25 * initial_guide),
+        )
+
+    # Ungrouped geometry (an arc chain) follows the cursor by moving the
+    # grabbed points a small step toward their targets and projecting back
+    # onto the hard rows.  The step is capped so one event cannot cross a
+    # folded branch, and the other points may move at most _GUIDE_OTHER_RATIO
+    # times that step.  Live drags take three such passes per event; the
+    # release solve stops early and has its own pass cap.  An arc that starts
+    # nearly flat may bend through flat, where its signed area is too small to
+    # be a reliable side test.  The panel passes the drag start as
+    # *reference_points* so the side test holds for the whole gesture.
+    orientation_guard = []
+    orientation_reference = pts
+    if reference_points is not None:
+        try:
+            candidate_reference = all_points(reference_points)
+        except (TypeError, ValueError):
+            candidate_reference = None
+        if candidate_reference is not None and len(candidate_reference) == point_count:
+            orientation_reference = candidate_reference
+    if not groups:
+        for triple in arcs:
+            first = orientation_reference[triple[0]]
+            across = orientation_reference[triple[1]] - first
+            along = orientation_reference[triple[2]] - first
+            area = _dot3(_cross(across, along), normal)
+            sides = _length3(across) * _length3(along)
+            if sides < 1e-12 or abs(area) <= _GUIDE_FLAT_SINE * sides:
+                continue
+            orientation_guard.append((triple, 1.0 if area > 0.0 else -1.0))
+
+    def orientation_preserved(state_y):
+        if not orientation_guard:
+            return True
+        state_pts = (matrix @ state_y)[: 3 * point_count].reshape(-1, 3)
+        for triple, sign in orientation_guard:
+            first = state_pts[triple[0]]
+            across = state_pts[triple[1]] - first
+            along = state_pts[triple[2]] - first
+            area = _dot3(_cross(across, along), normal)
+            if sign * area <= 0.0:
+                return False
+        return True
+
+    direct = not groups
+    if direct and target_rows and initial_hard <= _GUIDE_FEASIBLE:
+        if not live:
+            guide_tolerance = max(
+                tolerance, min(_GUIDE_LIVE_FLOOR, 0.1 * initial_guide)
+            )
+    if (
+        direct
+        and target_rows
+        and initial_hard <= _GUIDE_FEASIBLE
+        and initial_guide > 0.0
+    ):
+        step_cap = max(0.5, _GUIDE_DIRECT_STEP * scale)
+        direct_jacobian = None
+        direct_iterations = max_iterations
+        if live:
+            direct_iterations = min(
+                direct_iterations, _GUIDE_DIRECT_LIVE_ITERATIONS
+            )
+        else:
+            direct_iterations = min(
+                direct_iterations, _GUIDE_DIRECT_RELEASE_ITERATIONS
+            )
+        for iteration in range(direct_iterations):
+            iterations = iteration + 1
+            gvec = guide_vector(y)
+            gnorm = float(np.linalg.norm(gvec))
+            if gnorm < best_guide:
+                best_y = y.copy()
+                best_guide = gnorm
+            if guide_tolerance >= 0.0 and gnorm <= guide_tolerance:
+                break
+            q0 = gnorm * gnorm
+            chosen = None
+            chosen_q = q0
+            # Try a fresh Jacobian first.  If that candidate fails, retry with
+            # the cached one, then with a half step and a fresh Jacobian.
+            for alpha, fresh in ((1.0, True), (1.0, False), (0.5, True)):
+                if not fresh and direct_jacobian is None:
+                    direct_jacobian = jacobian_reduced(y)
+                    if not direct_jacobian.shape[0] or not direct_jacobian.shape[1]:
+                        break
+                trial = y.copy()
+                applied = 0.0
+                for index, target in target_entries:
+                    base = 3 * index
+                    current = trial[base : base + 3]
+                    delta = np.asarray(target, dtype=float) - current
+                    size = float(np.linalg.norm(delta))
+                    if size <= 0.0:
+                        continue
+                    step = min(size, step_cap) * alpha
+                    trial[base : base + 3] = current + delta * (step / size)
+                    applied = max(applied, step)
+                if applied <= 1e-12:
+                    break
+                trust = 2.5 * applied + 2e-4 * scale
+                candidate, hard_after, _project_steps = project_hard(
+                    trial,
+                    initial_jacobian=None if fresh else direct_jacobian,
+                    max_move=trust,
+                )
+                if hard_after > _GUIDE_FEASIBLE:
+                    continue
+                if not orientation_preserved(candidate):
+                    continue
+                move = (matrix @ (candidate - y))[: 3 * point_count]
+                other_step = largest_point_move(move, other_point_indices)
+                limit = other_ratio * applied + 1e-6 * scale
+                if (
+                    other_rows
+                    and math.isfinite(other_ratio)
+                    and other_step > limit
+                ):
+                    continue
+                candidate_guide = float(
+                    np.linalg.norm(guide_vector(candidate))
+                )
+                candidate_q = candidate_guide * candidate_guide
+                if candidate_q < q0 - 1e-9 * max(1.0, q0):
+                    chosen = candidate
+                    chosen_q = candidate_q
+                    break
+            if chosen is None or chosen_q >= q0 - 1e-9 * max(1.0, q0):
+                break
+            y = chosen
+        _rows, final_hard = hard_evaluate(y)
+        final_guide = float(np.linalg.norm(guide_vector(y)))
+        if final_hard <= _GUIDE_FEASIBLE and final_guide < best_guide:
+            best_y = y.copy()
+            best_guide = final_guide
+
+    if (
+        not direct
+        and target_rows
+        and initial_hard <= _GUIDE_FEASIBLE
+        and initial_guide > 0.0
+    ):
+        for iteration in range(max_iterations):
+            iterations = iteration + 1
+            _rows, hard_norm = hard_evaluate(y)
+            gvec = guide_vector(y)
+            gnorm = float(np.linalg.norm(gvec))
+            if hard_norm <= _GUIDE_FEASIBLE and gnorm < best_guide:
+                best_y = y.copy()
+                best_guide = gnorm
+            if guide_tolerance >= 0.0 and gnorm <= guide_tolerance:
+                break
+            jacobian = jacobian_reduced(y)
+            if not jacobian.shape[0] or not jacobian.shape[1]:
+                break
+            try:
+                _left, singular, vt = np.linalg.svd(
+                    jacobian, full_matrices=True
+                )
+            except np.linalg.LinAlgError:  # pragma: no cover - defensive
+                break
+            columns = jacobian.shape[1]
+            if not singular.size:
+                break
+            rank = int(
+                np.sum(singular > _NULL_SPACE * float(singular[0]))
+            )
+            if rank >= columns:
+                break
+            z_basis = vt[rank:].T
+            gz = g_rows @ z_basis
+            if gz.size == 0 or float(np.max(np.abs(gz))) <= 1e-9 * max(
+                1.0, scale
+            ):
+                break
+            try:
+                z = np.linalg.lstsq(
+                    gz, -gvec, rcond=_GUIDE_TARGET_CUTOFF
+                )[0]
+            except np.linalg.LinAlgError:  # pragma: no cover - defensive
+                break
+            delta = z_basis @ z
+            if float(np.linalg.norm(delta)) <= 1e-11 * scale:
+                break
+            full_delta = matrix @ delta
+            point_delta = full_delta[: 3 * point_count]
+            tan_size = float(
+                np.linalg.norm(full_delta[: 3 * point_count])
+            )
+            limit = _GUIDE_STEP_FRACTION * scale
+            if tan_size > limit:
+                delta = delta * (limit / tan_size)
+            q0 = gnorm * gnorm
+            step_vector = g_rows @ delta
+            linear_q = float(
+                np.dot(gvec + step_vector, gvec + step_vector)
+            )
+            if q0 - linear_q <= 1e-8 * max(1.0, q0):
+                break
+
+            def attempt(alpha):
+                trial = retract(y, delta * alpha)
+                trial_move = float(
+                    np.linalg.norm((matrix @ (trial - y))[: 3 * point_count])
+                )
+                trust = 2.0 * trial_move + 1e-4 * scale
+                candidate, hard_after, _project_steps = project_hard(
+                    trial, initial_jacobian=jacobian, max_move=trust
+                )
+                if hard_after > _GUIDE_FEASIBLE:
+                    return None, math.inf
+                candidate_guide = float(
+                    np.linalg.norm(guide_vector(candidate))
+                )
+                return candidate, candidate_guide * candidate_guide
+
+            best_state = None
+            best_q = q0
+            alpha = 1.0
+            for _attempt in range(2):
+                candidate, candidate_q = attempt(alpha)
+                if candidate is not None:
+                    if candidate_q < best_q:
+                        best_q = candidate_q
+                        best_state = candidate
+                    if best_state is not None:
+                        break
+                elif candidate_q is None:
+                    if alpha > 0.5:
+                        alpha *= 0.5
+                        continue
+                    break
+                alpha *= 0.5
+            if best_state is None or best_q >= q0 - 1e-9 * max(1.0, q0):
+                break
+            y = best_state
+
+        _rows, final_hard = hard_evaluate(y)
+        final_guide = float(np.linalg.norm(guide_vector(y)))
+        if final_hard <= _GUIDE_FEASIBLE and final_guide < best_guide:
+            best_y = y.copy()
+            best_guide = final_guide
+
+    final_x = matrix @ best_y
+    final_points, final_circles = _state_circles(
+        final_x, point_count, circles, free
+    )
+    final_rows, final_owners = _evaluate(
+        final_x,
+        point_count,
+        segs,
+        constraints,
+        origin,
+        normal,
+        arcs,
+        circles,
+        free,
+    )
+    totals = {}
+    for row, owner in enumerate(final_owners):
+        totals[owner] = totals.get(owner, 0.0) + float(final_rows[row] ** 2)
+    problems = [
+        (index, math.sqrt(total))
+        for index, total in sorted(totals.items())
+        if math.sqrt(total) > _row_tolerance(constraints[index])
+    ]
+    broken = _unmeasurable(
+        final_points, segs, arcs, final_circles, constraints
+    )
+    report.update(
+        points=[tuple(float(c) for c in row) for row in final_points],
+        residual=float(np.linalg.norm(final_rows)) if final_rows.size else 0.0,
+        max_residual=max(
+            (math.sqrt(value) for value in totals.values()), default=0.0
+        ),
+        problems=problems,
+        broken=broken,
+        iterations=iterations,
+        ok=not problems and not broken,
+        circle_normals=[
+            tuple(float(component) for component in row[2])
+            for row in final_circles
+        ],
+        dof=(
+            _degrees_of_freedom(
+                final_x,
+                point_count,
+                segs,
+                constraints,
+                origin,
+                normal,
+                arcs,
+                circles,
+                free,
+                reduction=reduction,
+                pinned=pinned,
+            )
+            if compute_dof
+            else int(pts.size)
+        ),
+    )
+    return report

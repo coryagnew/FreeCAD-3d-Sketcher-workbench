@@ -1,5 +1,9 @@
 # Sketch3D — an editable sketch in three dimensions for FreeCAD
 
+**Maintainer:** Cory Agnew <CoryAgnew103@gmail.com>
+
+**Repository:** <https://github.com/coryagnew/FreeCAD-3d-Sketcher-workbench>
+
 FreeCAD's Sketcher is planar by design: a sketch lives on one 2D plane and its
 constraints are 2D constraints. This addon adds a second, different thing: a
 **3D sketch** whose points are free in space and whose constraints are solved in
@@ -7,7 +11,7 @@ three dimensions.
 
 The sketch still looks and feels like a sketch — there is a visible plane with a
 grid, an origin with its three axes, click-to-place points, connected segments
-and a constraint toolbar — but nothing is locked to that plane. Opening a sketch
+and constraint toolbars — but nothing is locked to that plane. Opening a sketch
 points the camera straight down its plane, so it starts in that plane's top view;
 after that the camera is yours, and the navigation cube, the standard views and
 every navigation style keep working while you draw, which is what makes drawing
@@ -20,13 +24,15 @@ step further. Both addons can be installed at the same time.
 ## Install
 
 Copy (or link) this folder into the `Mod` directory of the FreeCAD version you
-run, then restart FreeCAD:
+run, then restart FreeCAD. To find the exact path for your version, run
+`FreeCAD.getUserAppDataDir()` in FreeCAD's Python console and use its `Mod`
+folder. Current releases use a versioned folder named `v<MAJOR>-<MINOR>`:
 
 | OS | Path |
 | --- | --- |
-| Windows | `%APPDATA%\FreeCAD\Mod\` (1.0), `%APPDATA%\FreeCAD\v1-1\Mod\` (1.1), `%APPDATA%\FreeCAD\v1-2\Mod\` (1.2) |
-| Linux | `~/.local/share/FreeCAD/Mod/` (1.0), `~/.local/share/FreeCAD/v1-2/Mod/` (1.2) |
-| macOS | `~/Library/Application Support/FreeCAD/Mod/` (1.0), `.../FreeCAD/v1-2/Mod/` (1.2) |
+| Windows | `%APPDATA%\FreeCAD\Mod\` (1.0), `%APPDATA%\FreeCAD\v1-1\Mod\` (1.1), `%APPDATA%\FreeCAD\v1-2\Mod\` (1.2), `%APPDATA%\FreeCAD\v26-3\Mod\` (26.3) |
+| Linux | `~/.local/share/FreeCAD/Mod/` (1.0), `~/.local/share/FreeCAD/v1-1/Mod/` (1.1), `~/.local/share/FreeCAD/v1-2/Mod/` (1.2), `~/.local/share/FreeCAD/v26-3/Mod/` (26.3) |
+| macOS | `~/Library/Application Support/FreeCAD/Mod/` (1.0), `.../FreeCAD/v1-1/Mod/` (1.1), `.../FreeCAD/v1-2/Mod/` (1.2), `.../FreeCAD/v26-3/Mod/` (26.3) |
 
 The folder must be named `Sketch3D` and contain `package.xml`:
 
@@ -35,18 +41,19 @@ The folder must be named `Sketch3D` and contain `package.xml`:
 ```
 
 While developing, link the folder instead of copying it, so edits are picked up
-on the next FreeCAD start:
+on the next FreeCAD start (change `v26-3` to the folder for your version):
 
 ```bat
-mklink /J "%APPDATA%\FreeCAD\v1-2\Mod\Sketch3D" "C:\path\to\Sketch3D"
+mklink /J "%APPDATA%\FreeCAD\v26-3\Mod\Sketch3D" "C:\path\to\Sketch3D"
 ```
 
 ```bash
-ln -s /path/to/Sketch3D ~/.local/share/FreeCAD/v1-2/Mod/Sketch3D   # Linux, macOS
+ln -s /path/to/Sketch3D ~/.local/share/FreeCAD/v26-3/Mod/Sketch3D   # Linux, macOS
 ```
 
 Requires FreeCAD 1.0 or newer (both PySide6 and PySide2 are supported) and
-numpy, which FreeCAD already ships.
+numpy, which FreeCAD already ships. Tested with FreeCAD 1.2 (OpenCASCADE
+7.8.1) and FreeCAD 26.3 (OpenCASCADE 8.0.2).
 
 ## Use
 
@@ -56,7 +63,52 @@ numpy, which FreeCAD already ships.
    that face; otherwise it is the global XY plane.
 3. The task panel opens with the sketch plane, a see-through grid and the three
    origin axes, which run across the view the way the 2D sketcher's do. Rotate
-   freely — the navigation cube works as usual.
+   freely — the navigation cube works as usual. The geometry buttons are on the
+   **3D Sketch geometry** toolbar: **Polyline**, **Line**, **Arc 3P**,
+   **Centre Arc**, **Circle**, **Circle 3P**, **Point**, **Construction**,
+   **Group**, **Ungroup**, **Scale**, **3D Trimex**, **3D Knot**, **Helix/Spiral**,
+   **Import external geometry**, **Create silhouette**, **Fillet** and
+   **Chamfer**.
+   They are active while the sketch panel is open. The creation, Construction,
+   Fillet and Chamfer icons are the 2D Sketcher's, with red point accents; the
+   Group, Ungroup, Scale, 3D Trimex, 3D Knot, Helix/Spiral, Import external
+   geometry and Create silhouette icons are the addon's own. The creation,
+   3D Trimex, 3D Knot, Import and Create silhouette icons carry the same red,
+   green and blue three-arrow 3D axes badge. Press a creation button to start its tool; the
+   button stays pressed while the tool runs. Press it again, press `Escape`, or
+   right-click in the view to end the tool. **Fillet** and **Chamfer** work on
+   a selection of two segments, or stay pressed while you click the first
+   segment and then the second, as in the 2D sketcher; see [Fillet](#fillet)
+   and [Chamfer](#chamfer). **Import external geometry** imports a selected
+   edge, face outline or vertex, or waits for picks in the 3D view; see
+   [Import external geometry](#import-external-geometry). **Create silhouette**
+   projects selected solids or faces along the current view into one or more
+   flat 2D outlines with holes, with a choice to keep or remove each silhouette
+   and hole before it is finalized; see [Create silhouette](#create-silhouette).
+   **Construction** is a toggle: with
+   a selection it turns the selected geometry into construction or back; with
+   nothing selected it stays pressed as the drawing mode. **Group** and
+   **Ungroup** create and delete rigid-group boundaries, and **Scale** scales
+   the selected geometry (one element, several elements or a box selection)
+   with a live preview; see [Scale selected geometry](#scale-selected-geometry).
+   **3D Trimex** extends or trims a selected line, arc or B-spline from its
+   selected end point; see [3D Trimex](#3d-trimex). **3D Knot** creates a
+   closed or open knot B-spline in free space; see [3D Knot](#3d-knot). **Circle: Fix plane**
+   and **Fillet/Chamfer: keep corner** sit together in one row of the task panel.
+   At the top of the panel, **Instructions** folds the info text for the active
+   tool away or opens it again. It starts open the first time, and it stays
+   the way you left it in later panels and after a restart. The **Elements**
+   box lists every point, line, arc, circle, ellipse and helix or spiral in
+   the sketch, with construction geometry and group membership marked. Click a row to select that element;
+   Ctrl+click or Shift+click selects more than one, and picks in the 3D view
+   mark their rows too.
+
+   The constraint buttons are on two more toolbars, **3D Sketch point
+   constraints** and **3D Sketch line constraints**, active while the sketch
+   panel is open. Their icons follow the 2D Sketcher's constraint-icon style,
+   with green points and the same red, green and blue three-arrow badge: the
+   point constraints use a red accent and the line constraints a blue one, so
+   the two toolbars and the element creation icons stay easy to tell apart.
 4. **Polyline**: click point after point; each click adds a segment continuing
    from the previous point, so a whole chain is one running tool. While the
    next segment is unplaced it is drawn live from the last point to the cursor
@@ -158,6 +210,29 @@ numpy, which FreeCAD already ships.
    click selects the whole wire path instead of one edge (see below).
    `Ctrl+click` still picks one element at a time, so a line and its endpoint
    can be selected together.
+
+   With no drawing tool active, double-click a segment or arc to select its
+   chain: the clicked element and every segment or arc joined to it end to end.
+   Elements join when they share an end point, or when a Coincident joins their
+   end points. An open chain and a closed loop are both selected; the chain
+   replaces the selection, so no points, circles or other elements stay
+   selected. If the connected geometry has a fork (a joint where three or more
+   element ends meet), the chain stops at the fork and keeps to the clicked
+   element's own branch; the other branches are not selected. Double-clicking a
+   grouped element still selects its whole group. The same chain selection works
+   when a segment or arc row is double-clicked in the element list.
+
+   **Drag a box on empty space** to select elements, as in the 2D sketcher.
+   Drag from top left to bottom right to select every point, segment, arc and
+   circle fully contained in the box. Drag from bottom right to top left to
+   select everything contained in the box and everything touching or crossing
+   it. A point used by a segment, arc or circle belongs to that element and is
+   not selected as a separate point by a box; click a point directly to select
+   it alone. Only loose points are selected as points by a box. The box is blue
+   while it selects contained elements only, and green and dashed while it also
+   selects touching ones. `Ctrl+drag` on empty space adds the box's elements to
+   the selection, and `Escape` during a drag cancels the box. The sketch origin
+   and the axes are not elements and are not picked by a box.
 10. **Drag a point** to move it. The point moves in the plane of the *current
    view*, so:
 
@@ -171,7 +246,8 @@ numpy, which FreeCAD already ships.
    constraints are re-solved before each repaint (at a rate that keeps the
    cursor responsive), the XYZ fields follow, and the 3D view is repainted as
    each solve lands. The view never shows a position the solver has rejected,
-   so a point that cannot move does not jump to the cursor and back.
+   so a dragged point held back by a constraint never jumps to the cursor and
+   back.
 
    **Dragging a segment** moves it in place in the same way: pressing away from
    every point but on a line grabs that line and both of its ends follow the
@@ -183,14 +259,15 @@ numpy, which FreeCAD already ships.
    **Dragging a circle** works the same way: pressing its curve grabs the
    circle and moves its centre and rim point together, so it keeps its radius.
 
-   **Dragging a selection** moves several elements as one. `Ctrl+click` them
-   into a selection, then press on any selected point, segment or arc and every
+   **Dragging a selection** moves several elements as one. `Ctrl+click` or a
+   box selects them, then press on any selected point, segment or arc and every
    selected element follows the cursor by the same offset: they keep their
    shapes and their spacing, and the selection stays selected, so the next drag
    takes it again. Pressing something that is *not* selected still picks just
-   that element, and pressing empty space clears the selection; to move one
-   element on its own while several are selected, click empty space (or
-   `Ctrl+click` the others out of the selection) first. The sketch origin is a
+   that element, and pressing empty space clears the selection and starts a
+   selection box if the mouse moves; to move one element on its own while
+   several are selected, click empty space (or `Ctrl+click` the others out of
+   the selection) first. The sketch origin is a
    fixed reference: it can be part of the selection but it never moves with it.
 
    **`Shift+X`, `Shift+Y`, `Shift+Z`** hold the gesture to a global axis. With
@@ -222,21 +299,40 @@ numpy, which FreeCAD already ships.
    take it off again.
 
    A press that does not move is just a selection; `Escape` during a drag
-   cancels it. A locked or dimensioned point stays still through the whole drag:
-   the status line says how far the constraints held it back when you let go.
-   A drag the sketch cannot solve leaves the geometry where it was, and the
-   status line names the row that cannot hold.
-   Each drag is a single undo step, except a drag the constraints hold completely
-   still, which changes nothing and leaves no step behind.
-11. Apply a constraint from the panel. The sketch re-solves immediately and the
-   status line reports the result. A row that cannot hold leaves the geometry
-   where it was and names itself in the status line. With one segment or two
-   points selected, press `D` to apply **Distance/Length** the way the 2D
-   sketcher does, without moving the mouse to the button.
+   cancels it. A point, segment, arc or circle that the constraints hold
+   completely in place, or a selection all of whose elements are held that way,
+   still selects on a press, but it does not start a drag: the status line says
+   it is fixed, and that removing a constraint frees it. A selection that also
+   holds a movable element still drags: the fixed points stay where they are
+   and the mobile ones follow the cursor. A circle counts as fixed when its
+   centre and rim point are fixed, even if another point on its rim can still
+   slide. Geometry that is only held back in part still drags, and the status
+   line says how far the constraints held it back when you let go. A drag the
+   sketch cannot solve leaves the geometry where it was, and the status line
+   names the row that cannot hold.
+   Each drag is a single undo step, except a drag that ends where it started,
+   which changes nothing and leaves no step behind.
+11. Apply a constraint from the **3D Sketch point constraints** or **3D Sketch
+   line constraints** toolbar. The point constraints toolbar holds
+   **Coincident**, **Distance/Length**, **Lock**, **Distance from sketch
+   plane**, **Align X**, **Align Y**, **Align Z**, **Symmetric**, **Distance
+   XY**, **Distance XZ** and **Distance YZ**. The line constraints toolbar
+   holds the constraints on elements: **Parallel**, **Perpendicular**,
+   **Angle**, **Equal**, **Tangent**, **Radius** and **Diameter**. Some
+   buttons work on more than one kind of element: **Distance/Length** measures
+   two points or one segment, **Coincident** also puts a point on a segment,
+   arc or circle, and **Symmetric** accepts points or segments. **Fillet** and
+   **Chamfer** are on the geometry toolbar; **Fillet/Chamfer: keep corner**
+   stays in the task panel beside **Circle: Fix plane**. The
+   sketch re-solves immediately and the status line reports the result. A row
+   that cannot hold leaves the geometry where it was and names itself in the
+   status line. With one segment or two points selected, press `D` to apply
+   **Distance/Length** the way the 2D sketcher does, without moving the mouse
+   to the toolbar.
 
    The **Auto remove redundants** box under the constraint list does what the
    2D sketcher's option of the same name does: a new constraint the sketch
-   already holds is removed at once, and the status line says so. It is off by
+   already holds is removed at once, and the status line says so. It is on by
    default, and it is saved with the sketch.
 12. **Delete key**: select points, segments, arcs or circles and press
     `Delete` to remove them in one undo step, together with the constraints
@@ -249,15 +345,54 @@ numpy, which FreeCAD already ships.
     constraint keeps a leftover point: a `Lock`, a plane or axis pin, a
     coincidence or a dimension goes with the point. The constraints that still
     have something to hold are kept, and the ones that lost what they held go
-    with the geometry. The key is the panel's while the panel is open, so
-    FreeCAD's own Delete never takes the sketch object away from under it. A
-    text box being edited - a coordinate field, FreeCAD's Python console, its
-    report view - keeps its own Delete, and with the constraint list focused
-    the status line points at **Remove selected constraint** instead.
-13. **Construction**: select points, segments, arcs or circles and press
-    **Construction**
+    with the geometry. While the panel is open the key is the panel's, so
+    FreeCAD's own Delete never takes the sketch object away from under it. The
+    panel claims the Delete shortcut before FreeCAD sees it, and the view
+    provider also refuses to delete the open sketch or its shape mirror from
+    the tree view. Close the panel before you delete the sketch. A text box
+    being edited - a coordinate field, FreeCAD's Python console, its report
+    view - keeps its own Delete, and with the constraint list focused the
+    status line points at **Remove selected constraint** instead.
+13. **Construction**: select points, segments, arcs, circles, ellipses, helices
+    or B-splines and press **Construction** on the **3D Sketch geometry** toolbar
     to turn them into scaffolding, drawn blue and dashed and left out of the
     sketch's shape — see [construction geometry](#construction-geometry).
+14. **Import external geometry**: select an edge, a face or a vertex of
+    another object and press **Import external geometry** on the **3D Sketch
+    geometry** toolbar, or press it with nothing selected and click the edge,
+    face or vertex in the 3D view. Imported geometry arrives locked at its
+    current position with ordinary Lock constraints; press **Lock** on it to
+    unlock it for moving and editing, and it still toggles between real and
+    construction geometry with **Construction**. To move a copy, select it,
+    press `Ctrl+C` and `Ctrl+V`, then drag the unconstrained copy. Whole solids
+    and shells are refused — see
+    [import external geometry](#import-external-geometry).
+15. **Copy and paste**: select points, segments, arcs, circles, ellipses,
+    B-splines, helices or spirals and press `Ctrl+C`, then `Ctrl+V` to paste
+    an unconstrained copy in place. The copy keeps the construction state of
+    the original but has no constraints or Lock rows, so copied locked geometry
+    pastes free, and it is selected after pasting so it can be dragged at once.
+    A copied helix or
+    spiral brings its helper points, radial helper lines and mother path or
+    centre; its parameter expressions are not copied. A whole rigid group in
+    the selection pastes as a new rigid group with its own group id and
+    centre, including a group that contains a helix or spiral; a partial group
+    selection pastes ungrouped. A copied imported B-spline is a real B-spline
+    with free control poles, and it can be grouped like any other B-spline.
+    Copy and paste works while the sketch panel is open; text fields keep
+    their own `Ctrl+C` and `Ctrl+V`.
+16. **Group and Ungroup**: select two or more points, segments, arcs, circles,
+    ellipses, helices or spirals — or a B-spline, including a copied imported
+    B-spline — and press **Group** on the **3D Sketch geometry** toolbar. Each
+    selected element and its control points join one rigid group; a helix or
+    spiral also brings its helper points, radial helper lines and mother path
+    or centre into the group. Their relative positions, sizes and shapes stay
+    fixed, while the whole group remains free to move and turn in 3D until
+    constraints hold it. Press **Ungroup** with any member of a group selected
+    to delete that group boundary; every member becomes independent geometry
+    again. Press **Scale** with any selection to scale it about an anchor
+    point; a touched group scales whole. See
+    [Scale selected geometry](#scale-selected-geometry).
 
 A click places its point on the sketch plane when nothing else gives its depth:
 the first point of a chain, a single point, or a point that no snap moves. The
@@ -287,14 +422,36 @@ ten a point reads at a glance and the cursor has more to aim at. A sketch saved
 with the old six-pixel default is lifted to ten once; any other size it holds
 is left alone.
 
-Once a sketch is **fully constrained** — the last solve left no degree of freedom,
-so no further constraint fits — its geometry is drawn green instead, the way the
-2D sketcher shows it, and the status line says so. The green wins over
+Fixed profile geometry is green by default. A point the constraints hold
+completely in place turns green, and so does an element whose defining points
+are all fixed: a segment with both ends fixed, an arc with its three points
+fixed, and a circle with its centre and rim point fixed. A partly fixed
+element shows green only on its fixed points; the element itself keeps the
+sketch colour until all of it is fixed. The green wins over
 `LineColor`/`PointColor`, because the colour is the signal: free a point again
-and the sketch re-solves and goes back to its own colour. `DoF` and
-`FullyConstrained` in the **Data** tab carry the same state, as the number of
-degrees of freedom left and whether there are none. Construction geometry keeps
-its own blue through all of this: scaffolding stays scaffolding.
+and the sketch re-solves and goes back to its own colour. When the last degree
+of freedom goes, every point and element is fixed, so every profile point and
+element is green, the way the 2D sketcher shows it, and the status line says
+so. `DoF` and `FullyConstrained` in the **Data** tab carry the same state, as
+the number of degrees of freedom left and whether there are none.
+
+Grouped geometry is purple, with grouped construction geometry dashed purple
+and a dashed purple bounding box and `Group N` label round each group. That
+keeps grouped geometry visibly apart from ungrouped amber geometry and from
+blue construction geometry, even when a group is fixed.
+
+Construction geometry keeps its blue colour, dashed lines for edges and blue
+points, whether it is fixed or not. A fixed construction point keeps its blue
+dot inside a larger green one, so it reads as a blue dot with a green ring. A
+fixed construction segment, arc or circle is not drawn with a green line: it
+stays blue and dashed, and its fixed state shows on its defining points, which
+are green (a green ring around the blue dot when the point is construction
+too). A construction element with a free defining point shows no green mark on
+that point, so it reads as not fixed. Selection is hot pink and always draws
+over the geometry: a selected line is a wider solid line and a selected point a
+larger dot, so a selected construction line covers its blue dashes and reads as
+picked. The drag rule uses the same fixed set, so a point or element with fixed
+defining points refuses a drag and frees when its last defining point is freed.
 
 ### The origin
 
@@ -309,8 +466,8 @@ and already on its plane.
 The three axes are selectable too, the way the 2D sketcher's are: click a line
 and it highlights in the selection colour. With one point and an axis,
 **Coincident** puts the point on the axis and **Distance/Length** gives the
-point's distance from it; pressing that distance again changes it. With one
-segment and an axis, **Parallel**, **Perpendicular** and **Angle** hold the
+point's distance from it; pressing that distance again changes it. With two points and an axis, **Symmetric** mirrors the two points about the
+axis. With one segment and an axis, **Parallel**, **Perpendicular** and **Angle** hold the
 segment against it; the angle runs from the axis to the segment's own
 start-to-end direction. With one circle or arc and an axis, the same three
 buttons act on its plane normal: **Angle** holds the angle between the normal and
@@ -339,9 +496,13 @@ origin — **pale yellow XY**, **pale magenta XZ**, **pale cyan YZ**. Each takes
 the light of the two axes it holds: red with green makes yellow, red with blue
 makes magenta, green with blue makes cyan. Pale, so a plane never reads as the
 one axis it does not hold — a saturated blue XY grid used to look like the Z
-axis. When the sketch plane lies on one of them, that coloured
-grid stands in for the sketch plane's own surface instead of two grids landing in
-the same place; the origin triad is still drawn either way.
+axis. Their grids leave the world axes and the plane borders to their own lines,
+so no two lines lie on the same place. The origin triad is drawn either way.
+
+The working plane is separate from the three world planes. When the sketch plane
+lies on one of the world planes, the working plane keeps its own grid and outline,
+drawn dashed over the coloured grid: the colour shows between the dashes, so
+both grids stay readable and each switch has its own visible effect.
 
 All of this is editing furniture and only appears while the sketch is open in
 its task panel: close the panel and the coloured grids and the sketch's own
@@ -358,15 +519,17 @@ for sketches created afterwards.
 
 The same switches are in the Data tab of each sketch (`ShowPlaneXY`,
 `ShowPlaneXZ`, `ShowPlaneYZ`), saved with the document, and `ShowGlobalPlanes`
-turns all three off at once.
+turns all three off at once. Pressing a plane button again turns the master
+switch back on, so the button never stays pressed over a hidden plane.
 
 **Show plane**, on the planes toolbar, switches the working plane off and on
-while a sketch is open: the sketch plane, its grid and outline, and the world
-plane that stands in for it when the sketch lies on one of the three. It leaves
-the Data tab switches alone and makes no undo step: the plane is editing
-furniture, so the switch is a view setting of the session, and it stays where you
-left it when the panel is reopened. The button is greyed out while no sketch is
-open, because only an open sketch draws a plane.
+while a sketch is open: the sketch plane, its grid and outline. It is independent
+of the **XY plane**, **XZ plane** and **YZ plane** buttons: those switch only the
+world planes, even when the sketch lies on one of them. It leaves the Data tab
+switches alone and makes no undo step: the plane is editing furniture, so the
+switch is a view setting of the session, and it stays where you left it when the
+panel is reopened. The button is greyed out while no sketch is open, because only
+an open sketch draws a plane.
 
 A **Distance XY / Distance XZ / Distance YZ** constraint draws a dashed line from
 the point straight to its plane in a deeper shade of that plane's colour, so it
@@ -432,8 +595,9 @@ as well — the axis decides the direction and the snap steps aside.
 
 ### Measuring a line
 
-Select a segment and press **Distance/Length** and the constraint is put
-between its two endpoints, so the dimension is the line's length — the same
+Select a segment and press **Distance/Length** on the **3D Sketch point
+constraints** toolbar, and the constraint is put between its two endpoints, so
+the dimension is the line's length — the same
 gesture as in the 2D sketcher, where a line plus the distance constraint gives a
 length. The dimension line and its value are drawn at once (violet, see below),
 and dragging either end stretches the line to that length.
@@ -444,17 +608,122 @@ points instead and `D` asks for the distance between them. A text box being
 edited keeps its own `D`, and so does `Ctrl+D`, so typing a value in a field is
 never cut short.
 
-The dialog starts on the value you typed last for that measure, not on the
-measured size. A run of equal lengths or distances is typed once. Each measure
-keeps its own value: a radius is not a diameter, and a fillet radius is not a
-distance. The value is kept in FreeCAD's settings, so the next sketch, the next
-file and the next session start from it too. Editing a constraint still shows
-that constraint's own value.
+The dialog starts on the size the selection has now, so pressing OK keeps the
+geometry where it is: **Distance/Length**, **Radius** and **Diameter** fill in
+the current length, distance, radius or diameter. **Fillet** and **Chamfer**
+start on the value you typed last for that measure, kept inside the corner's
+limit, so a run of equal fillets or chamfers is typed once. A fillet radius and
+a chamfer distance keep their own value. The values are kept in FreeCAD's
+settings, so the next sketch, the next file and the next session start from
+them too. Editing a constraint still shows that constraint's own value.
+
+### Units in dimension dialogs
+
+Every dimension dialog is a quantity field, the way the 2D sketcher's is. Type
+a value with a unit suffix straight into the field, such as `10 mm`, `1 in`,
+`2"`, `1/2 in`, `1 ft` or `0.5 rad`, or type a plain number and pick its suffix
+from the **Unit** list beside the field. The list offers `mm` for millimetres,
+`"` or `in` for inches, `cm`, `m`, `ft` or `'` for feet, `um`, `km`, `yd`,
+`mi`, `nm`, `dm`, `mil` and `thou`; an angle takes `deg` or `°` for degrees,
+`rad` for radians and `gon` for gradians. A plain number is read in the
+suffix picked in the list, starting with `mm` for a length and `deg` for an
+angle. FreeCAD's own quantity parser reads the value, so a suffix typed here
+means the same as in the 2D sketcher.
+
+The value is converted to the sketch's own units when it is accepted -
+millimetres for a length and degrees for an angle - so `2"` holds a length of
+50.8 mm, `1 in` the same, and `0.5 rad` holds about 28.65°. Changing the
+suffix in an open dialog converts the number shown to the new unit; leaving
+the number untouched keeps the exact size it stood for. The dialog remembers
+the suffix used last for lengths and for angles while the panel is open, so
+a run of inch dimensions is typed once. A value of the wrong kind, such as a
+mass or a length in an angle dialog, keeps the dialog open and says what is
+wrong. The constraint list and the 3D labels show the model value, in
+millimetres or degrees.
+
+This works for every value the panel asks for: **Distance/Length**, **Radius**,
+**Diameter**, **Distance to axis**, the plane distances, **Angle** in all its
+forms, **Fillet** and **Chamfer**, and **Edit** on an existing dimension row.
+
+### Names and expressions
+
+Every dimension dialog has a **Name** field and an **fx** button, like the 2D
+sketcher's dimension dialog. Type a name such as `Width` to name the constraint;
+the name must start with a letter or underscore and use only letters, digits and
+underscores, and it must be unique in the sketch. Click **fx**, or type `=` in
+the value field, to open the expression editor. The editor checks the expression
+as you type and shows its value below the field; **OK** stores the expression and
+disables the plain value field until **Clear expression** is pressed. A named
+valued constraint can be used in another expression of the same sketch as
+`Constraints.Width`, and from another object or a spreadsheet as
+`Sketch.Constraints.Width` (using the sketch's object name).
+
+Expressions use FreeCAD's own expression engine, so numbers, units, functions,
+spreadsheet aliases such as `Sheet.width`, `App::VarSet` properties such as
+`Vars.width`, and other document objects all work. These are FreeCAD's
+global-variable mechanisms: a spreadsheet alias or a `VarSet` property is one
+named value that several sketches and other objects can share. A length
+expression must
+give a length (or a plain number, read in millimetres) and an angle expression
+must give an angle (or a plain number, read in degrees). A turns expression
+must give a plain number without a unit. A wrong unit, a syntax error, a
+missing name, a loop between expressions and a value outside the constraint's
+range are refused with a message, and the dialog stays open. When a
+spreadsheet cell, VarSet property or named constraint changes, the sketch
+recomputes, solves and updates its shape; other objects that use
+`Sketch.Constraints.<name>` follow too.
+
+The **Helix/Spiral** dialog uses the same formula editor on the **Pitch**,
+**Turns**, **Start radius** and **End radius** fields of a point spiral and an
+open path helix, and on the one **Radius**, one **Clock angle** and **Turns**
+field of a closed loop helix. Each field has its own **fx** button; an
+expression-driven value shows its expression and value below the row, disables
+the spin box, and has a **Clear expression** button. Spreadsheet aliases,
+`App::VarSet` properties, named constraints such as `Constraints.Width` and
+other document objects work there too. Length values (plain numbers are
+millimetres) stay in range: pitch greater than zero, radii zero or more, no
+value above 1e9 mm, and the whole helix or spiral within the 200-turn limit. A
+clock angle expression is an angle (plain numbers are degrees) from 0 to 360
+degrees; a radius expression on a closed loop helix drives both ends of the
+helix. A turns expression is a plain dimensionless number without a unit, at
+most 200: a point spiral needs at least 0.001 turns (and a pitch of at most
+1e9 mm), an open path helix needs at least 1 turn, and a closed loop helix needs
+more than 1 turn and snaps to the nearest allowed closing turn count. Pitch and
+Turns cannot both have expressions at the same time: while a
+pitch expression drives a point spiral or an open path helix its turns **fx**
+button is disabled, and while a turns expression drives it its pitch fields and
+pitch **fx** buttons are disabled. Closed loop pitch fields have no formula
+editor: their values are computed from the allowed closing turn counts. A radius
+expression on a **Continuous** end stays stored but inactive
+while that radius is 0. When a source changes, the sketch recomputes and
+updates the helix or spiral curve and its construction helper points, and the
+expressions are saved with the file. The Clock angle constraint row also uses
+the same dimension dialog, so it can be named and driven by an expression like
+any other angle.
+
+The constraint list supports multi-selection: click a row to select it,
+`Ctrl+click` to add or remove a row, or `Shift+click` to select a range. **Remove
+selected constraint** removes every selected row in one undo step. **Edit** and
+**Rename** work on one row at a time and ask for a single selection.
+
+Named constraints show their name at the start of their row in the constraint
+list, and an expression-driven row ends with `(fx)`. **Rename** gives any
+constraint - valued or not - a name or changes it; renaming a valued constraint
+rewrites the local `Constraints.<old>` references in the sketch's other
+expressions, and the `Sketch.Constraints.<old>` references in other document
+objects and spreadsheet cells, to the new name. A name that an expression still
+uses cannot be cleared; rename it instead. Naming or expression-driving a
+chamfer keeps its corner as construction geometry, so its cut distance is held
+by Distance rows that carry the name and expression. Names, expressions and the
+hidden properties that link them to FreeCAD's expression engine are saved with
+the sketch and restored when the file is reopened.
 
 ### Measuring an angle
 
 Select two segments and press **Angle**: the dialog offers the angle they make
-now, in degrees, and the constraint keeps it there. Two segments that share a
+now, in degrees by default, and the constraint keeps it there. The angle can
+be typed in degrees, radians or gradians (see [Units in dimension
+dialogs](#units-in-dimension-dialogs)). Two segments that share a
 point are measured *inside* the corner — between the two directions leaving
 the shared point — so it is the angle you see at the joint, not its supplement.
 The solve turns the arms rather than resizing them: an arm nobody dimensioned is
@@ -518,11 +787,16 @@ ends, so a circle and an arc, or two circles, always use their plane normals.
 
 ### Fillet
 
-Select two segments that meet at a corner and press **Fillet**, then type the
-radius. Like the 2D sketcher's fillet, the corner is rounded: both segments are
-trimmed back to the arc's tangent points and the corner point itself goes away
-when nothing needs it; a fillet on a fully constrained sketch keeps it, and
-turn on **Fillet: keep corner** below to keep it on any sketch. The dialog starts
+Select two segments that meet at a corner and press **Fillet** on the geometry
+toolbar, then type the radius. Or press **Fillet** first and click the two
+segments in turn (near an endpoint counts as its segment, and a drag box works
+too): the tool stays active, the button stays pressed, and the same dialog
+opens after the second click. `Escape`, a right click or pressing the
+button again ends the active tool. Like the 2D sketcher's fillet, the corner is
+rounded: both segments are trimmed back to the arc's tangent points.
+**Fillet/Chamfer: keep corner** is on by default, so the corner point stays as
+a construction point; turn the box off to delete it when nothing needs it (a
+fillet on a fully constrained sketch keeps a corner that rows name even then). The dialog starts
 on the radius you typed last, kept inside the corner's limit, so a run of equal
 fillets is typed once. The dialog offers
 the largest radius that still fits, and refuses a bigger one
@@ -533,9 +807,11 @@ at the radius and tangent to both arms already, so the other geometry stays
 where it is. A sketch that was fully constrained is solved at the end, because
 the fillet holds every point it adds; the panel then says the sketch is still
 fully constrained. If the trim makes an `EqualLength` row untrue - it names a
-trimmed arm and a segment that stayed - the row becomes a `Distance` on the
-staying segment at the length it has, so the sketch keeps its degrees of freedom
-and nothing else moves.
+trimmed arm and one or more elements that stayed - the staying elements keep
+the equality they had among themselves, and one staying segment becomes a
+`Distance` on the length it has; when no segment stayed, the row becomes a
+`Distance` on its first segment. The sketch keeps its degrees of freedom and
+nothing else moves.
 
 The fillet is real geometry, not a stand-in:
 
@@ -576,22 +852,26 @@ The fillet is real geometry, not a stand-in:
   alone, so the arc can still take the long way.
 * Only corners where exactly *two* segments meet can be filleted; a polyline
   joint with three or more segments is refused rather than guessed at.
-* On an under-constrained sketch, or on a fully constrained one whose corner
-  carries no rows of its own, the corner point is deleted, so constraints that
-  referenced it (a `Lock` on the corner, a `Distance/Length` to it, ...) are
-  removed too, and the message in the panel says how many. An `Angle` between the two arms goes with
+* With **Fillet/Chamfer: keep corner** off, on an under-constrained sketch, or
+  on a fully constrained one whose corner carries no rows of its own, the
+  corner point is deleted, so constraints that referenced it (a `Lock` on the
+  corner, a `Distance/Length` to it, ...) are removed too, and the message in
+  the panel says how many. An `Angle` between the two arms goes with
   it, since the corner it was measured at is gone. Constraints on the two arms
   themselves are kept, and the segments keep their indices. Each trimmed arm
   also keeps the direction it was stored in, so an `Angle` row on one arm still
   measures the angle it did before.
 * On a fully constrained sketch, the panel keeps a corner that rows name even
-  when **Fillet: keep corner** is off. Deleting it would take those rows away,
+  when **Fillet/Chamfer: keep corner** is off. Deleting it would take those rows away,
   and they can be the only thing holding the arms; the sketch would not stay
   fully constrained. The message says why. It is the same construction point
   the box keeps. An explicit core call with `keep_corner=False` still deletes
   it.
-* Turn on **Fillet: keep corner** in the task panel before pressing Fillet to
-  keep the corner on an under-constrained sketch too. It stays as a construction point at the meeting of
+* Leave **Fillet/Chamfer: keep corner** on in the task panel (beside
+  **Circle: Fix plane**) before pressing Fillet or Chamfer to keep the corner
+  on an under-constrained sketch too. The
+  box is on by default for each new sketch. The corner stays as a construction
+  point at the meeting of
   the two leg lines, held there by an `On line` row on each arm that is left,
   so every row that names the corner as a point - a `Lock`, a `Distance`, an
   `On circle`, a `Symmetric` - stays attached and still measures that point.
@@ -615,8 +895,9 @@ The fillet is real geometry, not a stand-in:
   so nothing is left to hold the arc's plane: in that exact case the sketch can
   keep one degree of freedom, and the panel's message says so. A row that
   measures a trimmed arm itself, such as an `EqualLength` with that shorter
-  arm, is changed to a length on the segment that stayed, so it cannot pull
-  against the fillet.
+  arm, keeps its equality among the elements that stayed and becomes a length
+  on one staying segment (or on its first segment when none stayed), so it
+  cannot pull against the fillet.
 
 The arc is picked like the rest of the sketch: click it in the 3D view to select
 it (the panel reads `1 arc(s)`) and press `Delete` to take it out, which leaves
@@ -631,22 +912,39 @@ move that is not allowed or jump to another solution.
 
 ### Chamfer
 
-Select two segments that meet at a corner and press **Chamfer**, then type the
-distance. Like the 2D sketcher's equal-distance chamfer, both segments are
-trimmed back by that distance from the corner and one straight segment joins the
-two cut points; the corner point itself goes away. The dialog offers the largest
-distance that still fits (the shorter of the two arms) and refuses a bigger one
-with a message naming that limit. At that maximum the cut reaches the far end of
-the shorter arm, so the arm is used up rather than left with no length.
+Select two segments that meet at a corner and press **Chamfer** on the
+geometry toolbar, then type the distance. Or press **Chamfer** first and click
+the two segments in turn: the tool stays active, the button stays pressed, and
+the same dialog opens after the second click. `Escape`, a right click or
+pressing the button again ends the active tool. Like the 2D sketcher's
+equal-distance chamfer, both segments are trimmed back by that distance from
+the corner and one straight segment joins the two cut points; the corner point
+itself goes away when nothing keeps it. The
+dialog offers the largest distance that still fits (the shorter of the two arms)
+and refuses a bigger one with a message naming that limit. At that maximum the
+cut reaches the far end of the shorter arm, so the arm is used up rather than
+left with no length.
 
 Everything else matches [filleting](#fillet): only corners where exactly two
-segments meet are accepted, constraints that referenced the corner are removed
-with a message saying how many, an `Angle` between the two arms goes with the
-corner, an `EqualLength` that the trim makes untrue becomes a length on the
-segment that stayed, and the other segments keep their indices. A chamfer always removes the
-corner: **Fillet: keep corner** is for fillets only. A fillet rounds the corner
-with a real arc; a chamfer is a single straight segment, so it adds no point of
-its own between the cut points.
+segments meet are accepted, an `EqualLength` that the trim makes untrue keeps
+its equality among the elements that stayed and becomes a length on one staying
+segment (or on its first segment when none stayed), each trimmed arm keeps the
+direction it was stored in, and the other segments keep their indices.
+**Fillet/Chamfer: keep corner** applies to chamfers with the same rule as
+fillets: the box is on by default, and with the box on the corner stays as a
+construction point, held by an
+`OnSegment` row on each arm that is left, so the constraints and dimensions
+that name it stay attached (a `Lock`, a `Distance`, an `On circle`, a
+`Symmetric`, and an `Angle` between the two arms, which still measures the same
+value). A kept corner also gets a `Distance` row to each cut point at the
+chamfer distance, so a fully constrained sketch is solved at the end and stays
+fully constrained. With the box off on a fully constrained sketch, a corner
+that rows name is kept the same way. An explicit call with `keep_corner=False`
+deletes the corner and the constraints that used it, with a message saying how
+many, and an `Angle` between the two arms goes with the corner. When the
+distance uses up both arms, no leg is left to hold the corner, so it is deleted
+as before. A fillet rounds the corner with a real arc; a chamfer is a single
+straight segment, so it adds no point of its own between the cut points.
 
 ### Circles
 
@@ -707,22 +1005,302 @@ A circle whose rim is constrained onto its centre has no radius left: it has no
 edge and nothing is drawn for it, but it is still there. Its centre is where it
 can still be found, and deleting either of its two points removes it.
 
+### Helix and spiral
+
+The **3D Sketch geometry** toolbar holds the seven element creation commands,
+the **Construction** toggle, **Group**, **Ungroup**, **Scale**, **3D Trimex**,
+**3D Knot**, **Helix/Spiral**, **Import external geometry**, **Create
+silhouette**, **Fillet** and **Chamfer**.
+**Helix/Spiral** is active while a sketch panel is open and is also in the
+**3D Sketch** menu. It reads the current selection and opens one of three
+boxes:
+
+* one selected point, or nothing selected, opens a **point spiral** box. It
+  says the user is creating a point spiral, centred on that point or on the
+  sketch origin lying flat to the current view, and uses the existing spiral
+  options and behaviours;
+* an open line, arc segment or contiguous open chain of segments and arcs opens
+  an **open path helix** box around that mother path;
+* a closed chain or one circle opens a **closed loop helix** box. The box says
+  the selected path is closed and always makes a closed loop helix;
+* anything else - a disconnected or branching chain, a circle mixed with other
+  elements, several loose points, or a path mixed with loose points - is
+  refused with a message in the status line.
+
+The values are checked as you type, and the helix or spiral is shown as a live
+preview in the view while the dialog is open. **OK** adds it as one undo step;
+**Cancel** leaves the sketch as it was. There is no separate closed helix check
+box.
+
+**Pitch**, **Turns**, **Start radius** and **End radius** of a point spiral and
+an open path helix each have an **fx** button for the formula editor (see
+[Names and expressions](#names-and-expressions)). The expression and its value
+show under the row, and **Clear expression** returns it to a plain typed value.
+Spreadsheet aliases, `App::VarSet` properties, `Constraints.<name>` of the same
+sketch and other document objects drive the helix or spiral; when a source
+changes, the curve and its construction helper points update on recompute. A
+radius expression is stored but inactive while that end condition is
+**Continuous**. A turns expression must be a plain number (no unit): from 0.001
+to 200 for a point spiral (with pitch at most 1e9 mm), from 1 to 200 for an open
+path helix, and above 1 to 200 for a closed loop helix; it cannot be combined
+with a pitch expression on the same helix. Expressions are kept when the helix
+is edited or its source is re-picked,
+and are saved with the sketch. A closed loop helix has one **Radius** field, one
+**Clock angle** field and one **Turns** field, each with an **fx** button; its
+three pitch fields have no formula editor because their values are computed
+from the allowed closing turn counts. A turns expression on a closed loop helix
+snaps to the nearest closing turn count.
+
+* **Hand** - Right or Left. For a path helix, Right follows the right-hand rule
+  around the travel direction and Left turns the other way. For a flat spiral,
+  Right turns counter-clockwise in the head-on view (looking along its normal)
+  and Left clockwise.
+* **Pitch** - for a point spiral, the distance between matching points on
+  neighbouring turns. A flat spiral uses `abs(end radius - start radius) /
+  pitch` turns.
+* **Turns** - all three boxes show the number of turns and each has an **fx**
+  button. Type a new value to make turns drive the helix: the pitch fields update
+  to their computed values, and on an open path the end clock angle follows the
+  new turn count. On a closed loop helix, a typed turn count snaps to the
+  nearest count that closes the curve. A turns expression takes a plain number
+  without a unit and at most 200: at least 0.001 for a point spiral (with pitch
+  at most 1e9 mm), at least 1 for an open path helix, and more than 1 for a
+  closed loop helix, where it snaps to the nearest closing turn count. When a
+  pitch expression
+  drives a point spiral or an open path helix, the Turns field and its **fx**
+  button are disabled. When a turns expression drives it, the Turns field and the
+  pitch fields with their **fx** buttons are disabled; on a closed loop helix a
+  turns expression disables the three pitch fields.
+* **Average / Minimum / Maximum (open path)** - an open path helix shows three
+  pitch fields for the gaps between matching points on neighbouring turns:
+  Average is the mean gap, Minimum the smallest gap and Maximum the largest
+  gap. Editing one field makes it the active pitch and solves the helix for it;
+  the other two fields fill with their computed, editable values. On a straight
+  path all the gaps are equal, so the three fields agree.
+* **Lock start and end clock angles and pitch** - an open path helix option,
+  checked by default. It keeps the start clock angle, end clock angle and pitch
+  together: altering one clock angle rolls the helix around the mother line and
+  moves both ends by the same amount, while the pitch stays the same. When it is
+  clear, both clock angles can be set independently from 0 to 360 degrees and
+  the pitch follows the turn fraction between them.
+* **Start clock angle / End clock angle** - for an open path helix, in degrees
+  from 0 to 360, 0 at 12 o'clock, increasing clockwise looking along the travel
+  direction.
+* **Average / Minimum / Maximum (closed loop)** - a closed loop helix shows the
+  three computed pitch fields. Only turn counts that close the curve are
+  allowed, so the pitch values are a discrete set. Typing a value picks the
+  nearest allowed value; the up and down arrows beside a pitch field jog it to
+  the next or previous available computed pitch value. No formula editor is
+  shown beside these fields.
+* **Radius / Clock angle** - a closed loop helix has one radius field and one
+  clock angle field. There are no start or end condition fields for a closed
+  loop helix: its ends always meet. With a sharp seam corner the allowed turn
+  counts are whole turns; a smooth non-planar loop can add a fractional
+  frame-twist offset. One turn is not allowed for a closed helix because it
+  leaves no gap between passes.
+* **Start radius / End radius** - for an open path helix, the distance from the
+  mother line to the helix start and end points. Both may be zero only when the
+  other is not; a flat spiral needs different start and end radii.
+* **Start condition / End condition** - for an open path helix. **Free** is the
+  natural end. **Parallel** keeps the end tangent parallel to the mother line
+  and keeps the radius, easing the turn rate and radius derivative to zero near
+  the end. **Continuous** puts the end on the mother line with a matching
+  tangent; its radius is 0 and the radius field is greyed out.
+
+A path helix keeps the mother path exact: straight pieces stay straight and
+arcs stay on their true circle. The frame is carried along the path by parallel
+transport, so a planar path stays flat and a path that turns in space does not
+flip. At a sharp joint the frame eases from the incoming direction to the
+outgoing one over a short blend on both sides of the joint, so the helix stays
+continuous instead of jumping. The blend uses a quarter of the shorter
+adjoining piece on each side. Inside the blend the normal and binormal turn
+together and are not square to the local path tangent; outside it they are the
+exact transported frame. On a closed circuit with a sharp corner at the seam,
+the seam frame is the same at both ends of the loop, so vertical, tilted and
+non-planar circuits close at whole turns for either hand and any start clock.
+A helix whose radius is larger than an arc's or circle's
+bend radius is allowed, with a warning in the dialog. A pitch that would need more
+than 200 turns, or a spiral whose radii would need more than 200 turns, is
+refused with a clear message rather than making an unusable curve.
+
+Each helix or spiral is built from construction geometry, so it can be adjusted
+without reopening the dialog:
+
+* a construction point at the helix start and another at the helix end;
+* for a path helix, a construction line running radially out from the mother
+  path's start point to the helix start point, and the same from the mother
+  path's end point to the helix end point;
+* for a flat spiral, a centre point (the selected point, or a new free
+  construction point at the origin), the start and end construction points, and
+  radial construction lines from the centre to each end when its radius is not
+  zero.
+
+The helper points and lines are construction geometry: drawn blue and dashed
+while the panel is open, solved and constrained like the rest, and left out of
+the sketch's shape. Dragging a helper point changes the radius or the clock
+position, and the helix follows. A zero-radius end has no radial line; its
+helper point is held on the mother point by a Coincident instead.
+
+Each radial construction line gets a **Clock angle** constraint, so the
+perpendicular construction lines can be constrained to an "o'clock" position
+looking at the start or end point head-on. Select one radial line and press
+**Angle** (or edit its `ClockAngle` row in the list) to set the angle from 0°
+to 360°. 0° is 12 o'clock: for a path helix it is world up projected square to
+the travel direction (world Y when the path runs nearly along Z); for a flat
+spiral it is the reference direction in the view plane. The clock increases
+clockwise looking along the travel direction (for a flat spiral, clockwise in
+its head-on view). Changing the clock angle keeps
+the helper's radius and changes the turn fraction, so the pitch follows; this
+is what lets nested helixes be clocked to mesh. Dragging the helper radially
+changes the radius without changing its clock.
+
+A helix or spiral can be put in a rigid group. Press **Group** with it selected:
+its helper points, radial helper lines and, for a path helix, every mother path
+segment or arc and its control points join the group too. A spiral brings its
+centre point, whether that point was chosen or created with the spiral. The
+whole group then moves, turns and scales as one rigid body, and the helix or
+spiral follows its grouped helpers and mother geometry. Dragging the grouped
+helix or spiral curve moves the whole group, like any other grouped member.
+
+The helix is selectable geometry. Double-click it in the view, or select it and
+press **Helix/Spiral**, to reopen the dialog with the effective pitch and radii
+it has now. A grouped helix or spiral is the exception: double-clicking it
+selects its whole group, like any other grouped element. **Re-pick path** (or
+**Re-pick centre**) closes the dialog and remembers the helix; select the new
+mother path or centre point and press **Helix/Spiral** again to reopen the
+dialog for the same helix with the new source. **OK** is one undo step and
+**Cancel** restores the previous state.
+
+Deleting a selected helix with **Delete** removes the helix and its radial
+construction lines, and removes its construction points when no other geometry
+or helix uses them. Deleting a mother path element or a helper point drops the
+helix and cleans up its unrelated helpers. A helix can also be toggled to
+construction like other geometry; a construction helix stays out of the shape.
+
+Each helix or spiral is one real `Part.BSplineCurve` edge of the sketch's
+shape, appended after the segments, arcs, circles and ellipses. A construction
+helix has no edge. A closed helix with a smooth seam is a periodic cubic
+B-spline with matching tangent and curvature at the seam. This makes its
+Frenet frame close round the loop, so a Part Sweep along it gives one valid
+closed solid with **Frenet** on; the default frame twists along a closed
+non-planar path and gives an invalid solid. A closed helix is capped at 720
+poles: a longer sample loop is resampled evenly and refitted, as a periodic
+spline for a smooth seam or a clamped spline for a sharp seam. If the reduced
+curve differs from the full loop by more than 0.2 mm, the helix is refused and
+the dialog asks you to split the path into multiple sections. A closed helix
+with a sharp seam corner keeps its corner, and no start or end point is needed.
+`SingleWire` joins segments, arcs and closed ellipses, so a sketch with a helix
+or B-spline keeps its compound shape and `SingleWireStatus` says why.
+
+### Import external geometry
+
+Press **Import external geometry** on the **3D Sketch geometry** toolbar to
+bring real geometry from another object into the sketch.
+
+* Select an edge, a face or a vertex of another object before pressing the
+  button, or press it with nothing selected and click the edge, face or vertex
+  in the 3D view. In the waiting tool, FreeCAD's own pick chooses the real
+  sub-element and the tool stays pressed for more picks; press it again, press
+  `Escape`, or right-click in the view to end it. When a plain click in the 3D
+  view selects a whole solid, expand it in the tree to pick its edge, face or
+  vertex, or Ctrl+click the sub-element in the view.
+* A line edge becomes a segment, a circular edge an arc or a circle, and a
+  vertex a point. A face imports the edges of all its boundary wires, the
+  outer boundary and any inner holes. A B-spline or Bezier edge becomes one
+  real B-spline curve (`Part.BSplineCurve`): its control poles are imported as
+  points, locked like the rest, and the sketch's shape carries one smooth
+  B-spline edge instead of a chain of straight segments. The curve keeps its
+  degree, knots, multiplicities, weights and periodicity. An ellipse or any
+  other curve that is not a B-spline is still sampled along its real edge and
+  imported as connected segments. A B-spline edge that cannot be rebuilt as a
+  real curve is refused with a message.
+* Shared endpoints reuse one imported point, so a face outline comes in as a
+  closed chain. Imported elements are locked at their saved position with
+  ordinary **Lock** constraints: they can be selected, constrained against,
+  deleted and toggled with **Construction**, but they cannot be moved,
+  dragged or coordinate-edited until unlocked. Select the imported elements
+  and press **Lock** (or remove their Lock rows in the constraint list) to
+  unlock them; they then move and edit like drawn geometry. A constraint that
+  would move a still-locked imported point fails and moves nothing. To get a
+  movable copy without unlocking the original, select the imported elements
+  and press `Ctrl+C` then `Ctrl+V`: the pasted copy has no constraints or Lock
+  rows, so it can be dragged or edited freely. A whole rigid group in the
+  selection pastes as a new unconstrained group. Copy and paste works on
+  points, segments, arcs, circles, ellipses, B-splines, helices and spirals; a
+  copied helix or spiral brings its helper points, radial lines and source
+  geometry.
+* The **Construction** drawing mode decides how a new import arrives. With the
+  mode off (the default) imported elements are ordinary geometry; while the
+  mode is on they arrive as construction geometry. Either way **Construction**
+  on a selection toggles the imported elements between construction and real
+  geometry.
+
+Only real edges, face boundaries and vertices are imported by this tool. A
+whole solid or shell is refused with a message; to turn solids or faces into a
+flat outline, use [Create silhouette](#create-silhouette) instead. The sketch
+itself and its hidden shape mirror are skipped when they are in the selection.
+
+A B-spline is one element in the panel and in the shape. Its control poles are
+ordinary sketch points: they can be selected, constrained and deleted. Press
+**Lock** with a B-spline selected to lock all its poles in one row, or lock its
+poles one by one; pressing **Lock** again on it unlocks its poles. A fixed
+B-spline draws in the fixed green colour, like fixed
+line geometry. A pasted copy has free poles, so dragging a pole changes the curve and dragging
+the curve moves all its poles; grouping a pasted copy (or several copies
+together) includes every pole, which keeps the curve rigid. A B-spline can be toggled with
+**Construction**, selected, copied and deleted. There is no tool to draw a new
+B-spline and no tangent or radius constraint for one.
+
+### Create silhouette
+
+Press **Create silhouette** on the **3D Sketch geometry** toolbar to project
+selected solids, faces, or several of them together along the current camera
+view into a flat 2D silhouette.
+
+* Select one solid, several solids, one face, or several faces before pressing
+  the button, or press it with nothing selected and pick in the 3D view or the
+  tree view afterwards. The tool keeps a selection-first or tool-first flow,
+  and in the waiting tool the preview follows your selection. A whole
+  assembly, Part container, or component inside one can be selected, as well as
+  its faces. Overlapping projections merge into one outline; objects that do not
+  overlap in the view become separate silhouettes in the same preview and final
+  sketch.
+* The silhouette follows the outer extent of the selected objects or faces and
+  includes their holes. It lies flat in a plane square to the view, at the
+  depth of the centre of the selected objects: nearer or farther camera view
+  does not move the result except to that centre depth. Curved shapes are
+  projected from their visible outline. A selected face that is edge-on in the
+  view has no visible area and is rejected with a message.
+* Before finalizing, a floating review dialog opens with one row for each
+  silhouette outline and hole, all accepted at first. The dialog is separate
+  from the task panel, so it stays easy to see on a small monitor. Clear a
+  row's tick, or click its loop in the 3D view, to remove that silhouette or
+  hole; clearing an outline also removes its holes. Rejected loops draw dim and
+  dashed while accepted loops draw bright. **Finalize silhouette** adds only the
+  accepted loops to the sketch as one new rigid group and leaves the selection
+  cleared; **Cancel silhouette** (or pressing the toolbar button again,
+  `Escape`, right-click in the view, or closing the dialog) discards the
+  preview. Finalized geometry is ordinary, unlocked sketch geometry in a rigid
+  group: points, segments, arcs, circles, ellipses and real B-splines can be selected,
+  edited, constrained and toggled with **Construction**, and **Ungroup**
+  separates them. The whole finalization is one undo step.
+
 ### Construction geometry
 
 Construction geometry is scaffolding: geometry you constrain other things to but
-do not want in the sketch's shape. Select a point, a segment, an arc or a circle —
-`Ctrl+click` several — and press **Construction**, and it turns into
-construction geometry, drawn **blue and dashed** instead of amber. Press it
-again and it is ordinary geometry once more. A mixed selection goes all one way
+do not want in the sketch's shape. Select a point, a segment, an arc, a circle,
+a helix, ellipse or B-spline — `Ctrl+click` several — and press **Construction** on the
+**3D Sketch geometry** toolbar, and it turns into construction geometry, drawn
+**blue and dashed** instead of amber. Press it again and it is ordinary geometry once more. A mixed selection goes all one way
 in a press: it becomes construction unless everything in it already was, in
 which case the press turns it all back. Each press is one undo step, and the
 selection label says `construction` when everything selected is construction.
 
-With nothing selected the button is the **drawing mode** instead, the way the
-2D sketcher's toggle works: it stays pressed, and the points, segments, arcs and
-circles the **Point**, **Line**, **Polyline**, **Arc 3P**, **Centre Arc** and
-**Circle** tools place next are construction too, so a whole scaffold is drawn
-in one go. Press it again and what you draw is ordinary
+With nothing selected the **Construction** button is the **drawing mode**
+instead, the way the 2D sketcher's toggle works: it stays pressed, and the
+points, segments, arcs and circles the **Point**, **Line**, **Polyline**,
+**Arc 3P**, **Centre Arc** and **Circle** tools place next are construction
+too, so a whole scaffold is drawn in one go. Press it again and what you draw is ordinary
 geometry again; drawing over an existing point reuses it and leaves it as it is.
 
 Construction geometry is drawn while the sketch is open in its task panel. With
@@ -744,8 +1322,197 @@ constrained and toggled back.
 Construction is a per-element flag, so a construction segment's two ends are
 ordinary points unless you flag them too: a point is geometry of its own here,
 and a corner shared with an ordinary segment has to stay in the profile.
-Filleting a corner keeps the new arc construction only when both arms were
-construction, so a corner that was scaffolding on both sides stays scaffolding.
+Filleting or chamfering a corner keeps its new edge (the arc or the cut
+segment) construction only when both arms were construction, so a corner that
+was scaffolding on both sides stays scaffolding.
+
+### Rigid groups
+
+A rigid group binds selected geometry together without holding it to the
+world. Select two or more points, segments, arcs, circles, ellipses, helices or
+spirals — or a B-spline, including a copied imported B-spline with free control
+poles — and press **Group** on the **3D Sketch geometry** toolbar. Every
+selected element and all the control points it uses, including a circle's
+extra rim points and a B-spline's control poles, join one group. A selected
+helix or spiral also brings in its helper points, radial helper lines and its
+mother path or centre point, so the rigid group holds everything that defines
+the curve. Each element keeps its relative position, dimension and shape to the
+others: segment lengths, angles, arc shapes, circle planes and helix or spiral
+shapes stay rigid together, while the whole group is free to move and turn in
+3D with six degrees of freedom for a non-planar group (five for collinear
+points, and the same six for a circle with a free plane orientation). Dragging
+any member moves the whole group; dragging a member of a group that has a Lock
+or another constraint moves the group the way that constraint allows, and a
+fully constrained group refuses the drag like fixed geometry.
+
+With no drawing tool active, double-click any grouped element in the view, or
+double-click its row in the element list, to select the whole group: every
+grouped point and every grouped segment, arc, circle, ellipse, helix, spiral or
+B-spline becomes selected together. A single click still selects only the
+element under the cursor. An ungrouped segment or arc starts the contiguous
+chain selection described above instead.
+
+Constraints target individual members as usual, so a group is held only as
+much as its members are constrained: one locked point leaves the group free to
+turn around it, two locked points leave a rotation about the line through them,
+and enough constraints on its members hold the whole group in place. The
+status line and constraint list count only the user's constraints; the hidden
+rigid-group row is not shown and cannot be removed except by ungrouping.
+Grouping or ungrouping does not move geometry, except for the group centre
+point described next.
+
+Making a group also adds a real construction **point at the centre of the
+group's bounding box** (the same point the Scale tool starts at). It joins the
+group, so it moves and scales with the other members, and dragging it drags the
+whole group. It is marked as construction in the element list, can be selected
+or picked in the view like any other point, and works as the centre point of a
+**Symmetric** constraint. Ungrouping keeps it in the sketch as independent
+construction geometry. Grouping again reuses a free construction point already
+at the centre instead of adding a duplicate. If deleting geometry leaves a
+group with only this construction point, the point and the group are removed.
+
+Grouped geometry is drawn **purple**, grouped construction geometry as dashed
+purple, and each group gets a **dashed purple bounding box** with a `Group N`
+label, so grouped elements read apart from ungrouped geometry. The element list
+marks each member with `(Group N)` and the selection label names the group
+when everything selected is in one group.
+
+Press **Ungroup** with any member of a group selected to delete its boundary.
+Every group the selection touches is dissolved whole; its elements become
+independent geometry again and keep their positions. Creating and deleting a
+group boundary is one undo step each. Grouping a helix or spiral includes its
+helper points, radial helper lines and mother path or centre; its own clock
+constraints step aside while it is grouped so the group can turn in 3D, and
+come back when it is ungrouped. Filleting or chamfering a corner of grouped
+segments adds the new arc, cut points and segments to the same group, and
+deleting geometry removes its group flags with it. Copy and paste keeps whole
+groups: when the copied selection holds every member of a rigid group (the
+construction centre point may be left out), pasting makes a new rigid group
+with a fresh group id, its own centre point, no user constraints and no Lock
+rows. The original group stays as it is. Copying several
+whole groups makes the same number of new groups, and selecting only part of a
+group pastes those elements ungrouped. A copied group can be dragged and
+constrained like any other group. A copied helix or spiral brings its helper
+points, radial helper lines and mother path or centre into the copy; its
+parameter expressions and other constraints are not copied. A group that
+contains a helix or spiral pastes as a new group, and the new helix or spiral
+stays rigid with its group.
+
+### Scale selected geometry
+
+Select any geometry and press **Scale** on the **3D Sketch geometry** toolbar.
+The selection can be one point or element, several picked points or elements,
+or a box selection. It does not need to be in a group. A floating, non-modal
+dialog opens outside the task panel.
+
+If the selection touches a rigid group, the whole group is scaled with it, so
+the group keeps its shape. Other selected geometry outside the group is scaled
+too. Selecting only members of one group still scales that whole group.
+
+* **Anchor point** - the point that stays fixed. Its X, Y and Z fields start
+  at the centre of the selection's bounding box; **Use selection centre** puts
+  them back there.
+* **Scale type** - **Uniform** uses one factor for all directions.
+  **Non-uniform** uses separate X, Y and Z factors along the chosen axes.
+* **Axes** - **Selection axes** follow the selected geometry: the longest
+  segment (or the major axis of an ellipse or the first circle's radius), the
+  across direction in its plane and the plane normal. **World axes** use the
+  global X, Y and Z directions.
+* **Live preview** - changing the anchor, type, factors or axes updates a blue
+  preview of the moved points and curves in the view. The sketch itself does
+  not change until you apply.
+* **Apply scale** closes the dialog and commits the whole selection change as
+  one undo step. **Cancel scale**, or `Escape`, closes it and leaves the
+  sketch unchanged.
+
+Every factor must be greater than zero. The tool refuses a selection with a
+user constraint that names any selected point or element, including the full
+members of a touched group, and refuses locked geometry; remove the
+constraints, unlock the geometry or ungroup it first. Constraints on geometry
+outside the selection do not block the scale.
+
+Helices and flat spirals scale like other geometry. Scaling a path helix moves
+and scales its mother path, its helper points and its radial construction
+lines; the mother path and helper geometry therefore have to be free of user
+constraints (the automatic clock angle rows follow the scale). Scaling a flat
+spiral moves its centre point, scales its helper points and radii, and turns
+its plane with a non-uniform scale. A selection or box selection that contains
+a helix or spiral uses the same live preview, anchor, factors and axes. A
+helix value driven by an expression is refused until the expression is cleared.
+
+Uniform scaling keeps circles and arcs as circles and arcs. Non-uniform
+stretching that makes a circle or arc non-round rebuilds it as a real ellipse
+or elliptical arc (`Part.Ellipse` / `Part.ArcOfEllipse`, an `Ellipse` element
+with a `Part::GeomEllipse` shape edge). It removes the old circle or arc,
+adds the ellipse's extra control point, keeps the group of the old element
+and keeps the construction flag. Ellipses are real elements: they show in the
+element list, select, move with their group, toggle with **Construction**,
+copy, paste and delete, and their shape edges follow circles and come before
+B-splines.
+
+### 3D Trimex
+
+Select one open line, arc or B-spline and one of its end points, then press
+**3D Trimex** on the **3D Sketch geometry** toolbar. You can also select just
+the end point when it belongs to only one open line, arc or B-spline. A
+floating, non-modal dialog opens outside the task panel.
+
+Enter an amount in the dialog:
+
+* A positive amount extends the selected end tangentially by that length. A
+  line gets longer along its direction; an arc continues round its circle; a
+  B-spline appends a tangent line at its end point.
+* A negative amount trims that end by that length. A line shortens along its
+  direction; an arc loses arc length from that end; a B-spline is shortened
+  along the curve.
+
+The preview updates in the 3D view as you change the amount and the view
+repaints at once. **Apply Trimex** closes the dialog and commits the change in
+one undo step. **Cancel Trimex**, or `Escape`, closes it and leaves the sketch
+unchanged.
+
+The selected line, arc or B-spline and its control points must be free of user
+constraints and must not belong to a rigid group, and the selected end point
+must not be locked. Remove constraints, unlock the geometry or ungroup it
+first. For an arc, select an end point, not the middle point. A closed B-spline
+has no open end to extend or trim. A trim too large for the geometry is
+refused without changing it.
+
+### 3D Knot
+
+Press **3D Knot** on the **3D Sketch geometry** toolbar with nothing selected.
+A floating dialog opens and asks for these values:
+
+* **Knot type** - the shape of the knot. **Simple overhand knot** is the
+  first type and is an overhand knot (trefoil). **Monkey's Fist knot** is the
+  second type: three coils wrap a ball around the X, Y and Z axes, with each
+  coil turned three times around the ball.
+* **Tightness factor** - how tight the knot turns are; the factor must be
+  greater than zero. For the overhand knot, larger values make the knot
+  deeper in 3D. For the Monkey's Fist, larger values spread the three coils
+  wider around the ball and make the fist fuller.
+* **Size** - the largest overall span of the knot in sketch units. The size
+  must be greater than zero.
+* **Open ends** - leave this box clear for a closed loop. Tick **Open ends
+  (two free ends)** to cut the loop open at its seam and make an open cubic
+  B-spline with two free ends.
+
+Press **OK** to close the dialog and create the knot as one B-spline with its
+control points, centred at the sketch origin in free space. The closed knot is
+periodic; the open knot is not periodic and has two distinct ends. The knot
+follows the sketch plane: on the XY plane it stands in 3D around the origin.
+The new change is one undo step. Press **Cancel**, or `Escape`, to close the
+dialog and leave the sketch unchanged. Starting another tool, making a new
+selection or undoing outside the panel also closes the dialog.
+
+A knot stays editable after creation. Select the knot B-spline and press
+**3D Knot** again, or double-click the knot in the 3D view or in the element
+list. The dialog opens as **Edit 3D Knot** with the current knot type, tightness
+factor, size and open-ends state filled in. Press **OK** to update the same
+B-spline in place as one undo step; its control point indices and B-spline
+index stay the same. Press **Cancel**, or `Escape`, to leave the knot
+unchanged. The knot values are saved in the document, so the knot stays
+editable after saving and reloading.
 
 ### Constraints in the 3D view
 
@@ -775,30 +1542,54 @@ rebuilt from the constraint list every time the sketch is drawn.
 | On line | 1 point and 1 segment | The point stays on the segment's endless line, so it can slide past either end; this is the row Coincident adds for a point and a segment |
 | On arc | 1 point and 1 arc | The point stays on the arc's supporting circle, in its plane at its radius; this is the row Coincident adds for a point and an arc, and the point can lie outside the drawn span |
 | Distance/Length | 2 points, or 1 segment | 3D distance between the two points, or the length of the selected line |
-| Lock | any points, segments, arcs and circles | Pins them where they are: a point itself, both ends of a segment, the start, middle and end of an arc, the centre and rim of a circle |
-| Distance from sketch plane | 1 point | Signed distance from the sketch plane, along its normal, wherever the sketch was created: the global XY plane, or the plane of a selected face. 0 holds the point on the plane; a nonzero distance draws a drop line to its foot on the plane |
+| Lock | any points, segments, arcs and circles | Pins them where they are: a point itself, both ends of a segment, the start, middle and end of an arc, the centre and rim of a circle. Pressing **Lock** again on locked geometry unlocks it |
+| Distance from sketch plane | 1 or more points, segments, arcs and circles | Signed distance from the sketch plane, along its normal, wherever the sketch was created: the global XY plane, or the plane of a selected face. Every selected point and every control point and end of a selected segment, arc or circle gets one row at the same signed distance: both ends of a segment, the start, middle and end of an arc, and the centre and rim points of a circle. 0 holds the points on the plane; a nonzero distance draws a drop line from each point to its foot on the plane |
 | Align X / Y / Z | 2 points | Equal coordinate along that global axis |
-| Symmetric | 3 points, 2 points and the origin, 2 points and a segment, or 2 segments | The first two points become symmetric about the third, which becomes their midpoint; with a segment, the two points mirror across its infinite line, and with two segments the first line's ends mirror about the second |
+| Symmetric | 3 points, 2 points and the origin, 2 points and a segment, 2 segments, or 2 points and a global axis | The first two points become symmetric about the third, which becomes their midpoint; with a segment, the two points mirror across its infinite line, with two segments the first line's ends mirror about the second, and with an X, Y or Z axis selected the two points mirror across that axis through the sketch plane origin |
 | Parallel | 2 segments; a segment and a circle; two circles or arcs; or 1 circle or arc and an axis | The segments are parallel in space; a segment is parallel to the circle's plane, so both ends stay the same distance from it; the two plane normals are parallel; or the plane normal is along the axis |
 | Perpendicular | 2 segments; a segment and an arc, or 2 arcs, that share a point or have ends joined by a Coincident; a segment and a circle; two circles or arcs that do not meet; or 1 circle or arc and an axis | The segments are perpendicular in space and, when the pair is otherwise on its own, their endless lines meet; at a joint the elements' tangents are square, so a segment runs along the arc's radius there; a segment and a circle's plane hold the segment along the plane normal, so its endless line pierces the plane and it can slide anywhere in it; otherwise the two plane normals are square to each other, or the plane normal is square to the axis |
-| Angle | 2 segments, two circles or arcs, or 1 circle or arc and an axis | The angle at the point the two segments' endless lines meet when the pair is otherwise on its own, between two plane normals, or between the plane normal and the axis, in degrees |
-| Equal length | 2 segments | The segments have the same length |
-| Equal radius | 2 arcs, 2 circles, or 1 of each | The elements have the same radius, so their diameters are equal too |
-| Tangent | 2 segments, arcs, or one of each, that share a point or have ends joined by a Coincident; 2 lines that do not meet; a segment and a circle; a circle and an arc or circle | At a joint, the two leave it as one line: a segment runs along an arc's tangent there, and two segments straighten into one. Two lines with no joint come onto one endless line, each keeping its length, and the row reads `Collinear`. A line and a circle touch in the circle's plane; two circles touch outside or inside in one shared plane, which is free to pitch, roll and yaw with a drag; an arc turns to the circle's plane |
+| Angle | 2 segments, two circles or arcs, 1 circle or arc and an axis, or 1 radial construction line of a helix or spiral | The angle at the point the two segments' endless lines meet when the pair is otherwise on its own, between two plane normals, between the plane normal and the axis, or the clock angle of a radial construction line, in degrees |
+| Clock angle | 1 radial construction line of a helix or spiral | The radial line points at the given o'clock position around the mother path tangent (or the spiral plane normal), from 0° to 360°: 0° is 12 o'clock, and the angle increases clockwise looking along the travel direction. Changing it keeps the helper radius and changes the helix turn fraction, so the pitch follows |
+| Equal length | 2 or more segments, arcs, circles, or a mix with a segment | The elements have the same length: a segment's straight length, an arc's length along its curve, or a circle's circumference |
+| Equal radius | 2 or more arcs, circles, or a mix of them | The elements have the same radius, so their diameters are equal too |
+| Tangent | 2 segments, arcs, or one of each, that share a point or have ends joined by a Coincident; 3 or more segments and arcs in one contiguous chain; 2 lines that do not meet; a segment and a circle; a circle and an arc or circle | At a joint, the two leave it as one line: a segment runs along an arc's tangent there, and two segments straighten into one. A contiguous chain gets one Tangent row at every joint. Two lines with no joint come onto one endless line, each keeping its length, and the row reads `Collinear`. A line and a circle touch in the circle's plane; two circles touch outside or inside in one shared plane, which is free to pitch, roll and yaw with a drag; an arc turns to the circle's plane |
 | Radius | 1 arc or circle | The arc or circle has this radius |
 | Diameter | 1 arc or circle | The arc or circle has this diameter (twice its radius) |
-| Distance XY | 1 point | Signed distance from the global XY plane (pale yellow) |
-| Distance XZ | 1 point | Signed distance from the global XZ plane (pale magenta) |
-| Distance YZ | 1 point | Signed distance from the global YZ plane (pale cyan) |
+| Distance XY | 1 or more points, segments, arcs and circles | Signed distance from the global XY plane (pale yellow) for every selected point and every control point and end of a selected segment, arc or circle |
+| Distance XZ | 1 or more points, segments, arcs and circles | Signed distance from the global XZ plane (pale magenta) for every selected point and every control point and end of a selected segment, arc or circle |
+| Distance YZ | 1 or more points, segments, arcs and circles | Signed distance from the global YZ plane (pale cyan) for every selected point and every control point and end of a selected segment, arc or circle |
 
 `Distance XY`, `Distance XZ`, `Distance YZ` and `Distance from sketch plane`
-take 0. A zero distance holds the point on that plane, so it is the way to pin a
-point to a global plane that is not the sketch plane, or to the sketch plane
+take 0. A zero distance holds the points on that plane, so it is the way to pin
+them to a global plane that is not the sketch plane, or to the sketch plane
 itself. `Distance from sketch plane` measures along the sketch plane's own
-normal, even when that plane is tilted: a positive value holds the point off the
-plane on the side the normal points to, and a negative value on the other side.
-A nonzero distance draws a dashed drop line from the point to its foot on the
-plane, with a small cross there, so the gap reads at a glance.
+normal, even when that plane is tilted: a positive value holds the points off
+the plane on the side the normal points to, and a negative value on the other
+side. A nonzero distance draws a dashed drop line from the point to its foot on
+the plane, with a small cross there, so the gap reads at a glance.
+
+These four buttons work on more than one selected point or element. The panel
+asks once for one signed distance and holds every relevant point at it: the
+selected points, both ends of a selected segment, the start, middle and end of
+a selected arc, and the centre and rim points of a selected circle (including
+extra rim points held on it). A point shared by several selected elements is
+held once. Each point gets one row of the same plane distance, so asking again
+changes those rows instead of adding a second measurement; the list shows one
+row per point. Limiting a segment's two ends to one distance holds the whole
+segment parallel to the plane. An arc or a circle drawn in another plane turns
+rigidly about its centre so its plane is parallel to the measured plane,
+keeping its radius and shape; a circle's stored plane normal and its extra rim
+points turn with it. Limiting all its control points then holds the whole arc
+or circle at that distance.
+
+The **Lock** button also unlocks: press it on geometry that is already locked
+and the Lock rows give up the selected points. A row that holds several points
+keeps the others locked, so unlocking one end of a locked segment leaves the
+other end held. A mixed selection locks its free points; but when every point
+in the selection is already held (some by Lock rows and some by other
+constraints, as after a fillet), pressing **Lock** unlocks the Lock rows.
+Imported geometry arrives locked with these same Lock rows, so pressing
+**Lock** on it unlocks it for editing; copy and paste still makes a free copy.
 
 The point constraints also accept the **origin** as one of their points, so
 `Coincident` between a point and the origin pins that point to the sketch
@@ -878,6 +1669,13 @@ arcs leave with the same tangent, and two segments straighten into one line -
 the way a path carries on, with the two arms pointing away from each other
 rather than folding up.
 
+A chain of three or more selected segments and arcs is accepted when the
+selection is contiguous: each element meets the next at an end, either at a
+shared point or through a Coincident. Press **Tangent** once and the panel adds
+one row at every joint. The selection order does not matter, and an open chain
+is read from one end to the other. A gap, a branch, or a circle in the
+selection is refused, because a circle has no ends to join.
+
 Two lines with no joint use the button's second purpose: they become
 **collinear**, as the 2D sketcher's Tangent button makes them. The second line
 turns to the first line's direction and slides across until both endless lines
@@ -951,17 +1749,31 @@ the status says the size cannot be reached. A distance, a plane distance, a
 radius or a diameter counts as met within a millionth of its own value, so the
 accuracy grows with the size.
 
-`Equal radius` holds two arcs, two circles, or one of each to the same radius.
-The **Equal** button chooses by the selection: two segments get Equal length,
-and two arcs or circles get Equal radius. Select the two elements and press
-**Equal**; the row reads `Equal radius A1, C1`. It holds only the sizes: it does
-not put the elements in
+`Equal length` holds two or more segments, arcs, circles, or a mix with a
+segment to the same length. A segment's length is its straight length, an
+arc's is the length along its curve from one end to the other through its
+middle point, and a circle's is its circumference. The **Equal** button
+chooses by the selection: any selection with a segment gets Equal length, so
+a line and an arc are made the same length, if they can; two or more arcs or
+circles with no segment get Equal radius. Select the elements and press
+**Equal**; the row reads `Equal length S1, A1, C1` or `Equal radius A1, C1,
+C2`. One row can name any number of elements, and each one after the first is
+held to the first one's length or radius. The panel refuses a selection with a
+segment of no length, an arc whose points are in a line, or a circle whose rim
+point sits on its centre; a saved row that loses a length is reported instead
+of passing as satisfied.
+
+An `Equal length` row holds only the lengths: it does not put the elements in
 one plane, make their planes parallel, or tie their centres together, and a
-circle's stored plane stays as drawn. Equal radii also mean equal diameters, so
-a `Radius` or `Diameter` row on either element must agree with it. The panel
-refuses a pair whose arc has no radius (its points are in a line) or whose
-circle has none (its rim point sits on its centre); a saved row that loses its
-radius is reported instead of passing as satisfied.
+circle's stored plane stays as drawn. `Equal radius` holds only the sizes: an
+arc or circle keeps its radius, and equal radii mean equal diameters, so a
+`Radius` or `Diameter` row on any of them must agree with it. Elements that
+already share a length or radius through an old row count as one group: if the
+whole selection already shares it, the panel adds nothing and says so.
+Otherwise the new row joins one element from each group, so no condition is
+repeated. A saved `Equal length` row keeps the elements that stayed equal when
+one of them is deleted, as long as two remain; a fillet keeps the staying
+elements equal too and holds one staying segment at its length.
 
 `Symmetric` is the 2D sketcher's point symmetry, in space: the first two
 selected points become mirror images of each other about the third, which ends
@@ -988,6 +1800,15 @@ segment must have a length, and neither mirrored point may lie on the line,
 because a point on the line is its own mirror. The solve may move the pair or
 the line, so `Lock` what has to stay; the constraint holds three conditions, so
 it removes three degrees of freedom.
+
+With an **X**, **Y** or **Z** axis selected, select two points and press
+**Symmetric**: the points mirror across that global axis line through the sketch
+plane origin. The pair's midpoint lies on the axis and the line joining the pair
+is square to it; the pair is free to move along the axis and to orbit it in
+opposite positions. The row reads `Symmetric P1, P2 about the X axis`. Neither
+mirrored point may lie on the axis (the origin lies on every axis), because a
+point on the axis is its own mirror. As with the segment form, the constraint
+holds three conditions, so it removes three degrees of freedom.
 
 `Lock` works on whole elements as well as on points: a selected segment is held
 by both of its ends, a selected arc by its start, middle and end, a selected
@@ -1026,8 +1847,8 @@ when the distance is changed, from the button or from the list.
 
 With the task panel closed the sketch behaves like any other Part feature in the
 3D view: click a line and it is selected as `Edge1` (the n-th segment that has
-an edge, followed by the arcs and then the circles), click a point and it is
-selected as `Vertex1` (the n-th point). Construction geometry has
+an edge, followed by the arcs, then the circles, then the helices), click a point
+and it is selected as `Vertex1` (the n-th point). Construction geometry has
 no name there, because it is not part of the shape; it is picked in the task
 panel instead. Both are highlighted in
 the view and shown in the tree, and either can be used as a reference elsewhere
@@ -1095,18 +1916,21 @@ The **SingleWire** switch in the Data tab makes the sketch's `Shape` one wire
 instead of a compound of separate edges. Tick it for a sweep along a complex
 path: FreeCAD then has one curve to follow, not a set of edges.
 
-The segments and arcs must meet two rules. They must form exactly one chain,
-open or closed, with no branch: every joint joins exactly two of them, and
-every segment and arc is part of the chain. A bare point is not an edge, so it
-does not appear in the wire. The two elements at every joint must also be
-tangent there, so the chain runs on smoothly. A circle is a closed chain of its
-own, so it can be the only element of such a sketch; it cannot join segments or
-arcs.
+The segments and arcs must form exactly one chain, open or closed, with no
+branch: every joint joins exactly two of them, and every segment and arc is
+part of the chain. A bare point is not an edge, so it does not appear in the
+wire. A joint may be a sharp corner; the edges do not have to be tangent there.
+A circle is a closed chain of its own, so it can be the only element of such a
+sketch; it cannot join segments or arcs.
 
 If the sketch does not meet those rules, it keeps its usual compound shape and
 the `SingleWireStatus` row in the Data tab says why. A joint may be one shared
-point or two points joined by a Coincident, like a Tangent joint. Construction
-geometry does not count.
+point or two points joined by a Coincident. Construction geometry does not
+count.
+
+When the one wire is made, the read-only `SingleWireLength` row in the Data tab
+shows its total length, through all of its lines and arcs. It is 0 when
+`SingleWire` is off or the elements do not form one wire.
 
 With `SingleWire` on, a plain click on the sketch in the 3D view selects the
 whole path, not one edge. The hidden mirror `Sketch3D_Shape` is selected as one
@@ -1128,13 +1952,40 @@ may keep its old shape. An open chain binds as one wire. A closed chain binds as
 a **Face** by default; set the binder's `MakeFace` property to false to keep one
 closed wire.
 
+A helix cannot join **SingleWire**. To sweep along a closed smooth helix,
+select its `Edge<n>` and tick **Frenet** in the Part Sweep task panel.
+
+#### Downgrade to child sub objects
+
+The **Downgrade options:** group in the Data tab holds three mutually exclusive
+checkboxes. Each checked option creates a hidden `Part::Feature` child for each
+matching set of the sketch's visible geometry, shown in a tree under the sketch
+and usable by other workbenches. Construction geometry is not part of a child's
+shape. Checking one option clears the other two; clearing all options removes
+the children and returns the sketch to its usual shape.
+
+- **DowngradeToGroups**: one child for each rigid group, containing all of the
+group's visible elements. Each element that is not in a group gets its own
+child (for example, an ungrouped segment and each of its ungrouped points).
+- **DowngradeToContiguous**: one child for each chain of segments and arcs
+joined end to end by shared points or `Coincident` rows, as in `SingleWire`.
+An orphaned element gets its own child. An element whose end meets a fork of
+three or more element ends gets its own child too. Circles, ellipses,
+B-splines, helices and loose points are not part of a segment/arc chain and
+get their own children.
+- **DowngradeToCoplanar**: one child for each set of elements lying in the same
+plane, including a single planar circle, arc, ellipse or planar curve. Segments
+that share a plane are grouped; skew segments stay separate. Elements that do
+not lie in a common plane (such as a 3D helix or a non-planar B-spline) and
+loose points not on a plane set get their own child.
+
 ## How it works
 
 The sketch is an `App::FeaturePython` object with a `Shape` property of its own,
 so it still has a normal `Part` shape (one edge per segment that has two
-distinct points, one edge per arc and per circle, one vertex per point) for
-pipes, sweeps, lofts and the rest of the Part workbench — or, with
-`SingleWire` on, one wire through all of those edges. It is not a
+distinct points, one edge per arc, per circle and per helix, one vertex per
+point) for pipes, sweeps, lofts and the rest of the Part workbench — or, with
+`SingleWire` on, one wire through the segments and arcs. It is not a
 `Part::FeaturePython` on purpose: that type comes with a C++ view provider
 (`PartGui::ViewProviderPartExt`) which draws the shape itself and silently
 ignores the Python scene a scripted view provider registers, so the sketch
@@ -1152,16 +2003,23 @@ is used as a reference in another workbench.
 ```
 Sketch3D/
 ├─ package.xml, Init.py, InitGui.py      addon metadata and entry points
+├─ LICENSE-Code                          MIT licence
 ├─ Resources/Icons/*.svg                 workbench and command icons
+├─ tests/*.py                            headless checks
 └─ freecad/Sketch3D/
+   ├─ __init__.py    package version and overview
    ├─ geometry.py    pure maths: plane basis, ray/plane picking, 2D hit tests
+   ├─ helix.py       pure maths: path frames, helix and spiral sampling, pitch
    ├─ solver.py      the constraint solver (numpy, damped least squares)
+   ├─ quantity.py    unit suffixes and the dimension dialog
+   ├─ expressions.py named constraints and expression links
    ├─ core.py        document object, editing API, solve-and-report
    ├─ nodes.py       the coin scene: plane, grid, origin, points, segments,
-   │                 arcs, circles
+   │                 arcs, circles, helices and spirals
    ├─ viewprovider.py drawing and selection highlighting
    ├─ taskpanel.py   the editing panel and its mouse/keyboard picking
-   ├─ commands.py    create/edit commands, plane from a selected face
+   ├─ helixdialog.py the Helix/Spiral dialog
+   ├─ commands.py    create/edit, constraint and plane commands
    └─ init_gui.py    workbench registration
 ```
 
@@ -1231,19 +2089,24 @@ Notes on the design:
 
 ## Tests
 
-The parts below the GUI are checked headlessly, using FreeCAD's own interpreter:
+The parts below the GUI are checked headlessly, using FreeCAD's own interpreter.
+Run these commands from the `Sketch3D` folder:
 
 ```bash
-"C:\Program Files\FreeCAD 1.2\bin\FreeCADCmd.exe" tests/test_core_math.py
-"C:\Program Files\FreeCAD 1.2\bin\FreeCADCmd.exe" tests/test_document.py
-"C:\Program Files\FreeCAD 1.2\bin\FreeCADCmd.exe" tests/test_panel_headless.py
+"<FreeCAD install>/bin/FreeCADCmd.exe" tests/test_core_math.py
+"<FreeCAD install>/bin/FreeCADCmd.exe" tests/test_document.py
+"<FreeCAD install>/bin/FreeCADCmd.exe" tests/test_panel_headless.py
 ```
 
-`test_document.py` covers the object, deletions, the circle geometry and its
-`Edge` numbering, the over-constrained report and a save/reload round trip;
-`test_panel_headless.py` drives the real task panel
-through a fake orthographic view to exercise picking, adding geometry, selecting
-and applying constraints.
+On Windows, for example, `<FreeCAD install>` is `C:\Program Files\FreeCAD 1.2`
+or `C:\Program Files\FreeCAD 26.3`. All three checks pass on FreeCAD 1.2
+(OpenCASCADE 7.8.1) and FreeCAD 26.3 (OpenCASCADE 8.0.2).
+
+`test_document.py` covers the object, deletions, the circle and helix geometry
+and their `Edge` numbering, the over-constrained report and a save/reload round
+trip; `test_panel_headless.py` drives the real task panel through a fake
+orthographic view to exercise picking, adding geometry, selecting and applying
+constraints, and the Helix/Spiral dialog and edit flow.
 
 The tree's visibility eye comes from FreeCAD's own view provider, which the
 headless tests cannot see: after touching the view provider, open a sketch and
@@ -1269,8 +2132,11 @@ drawing and crosses it out again.
   degrees for a `Parallel` or `Perpendicular`), but the count at that first spot
   is still the singular one. An `Angle` already exactly at its target of 0° or
   180° is counted the same way until one of the two is nudged.
-- No splines, trim or dimension-driven editing in the 3D view: points,
-  straight segments, arcs and circles. The **Arc 3P** tool draws a three-point
+- No B-spline drawing tool, trim or dimension-driven editing in the 3D view:
+  points, straight segments, arcs and circles are drawn there, while imported
+  B-splines arrive as real B-spline curves with fixed knots and weights. A
+  B-spline has no tangent, curvature or radius constraint of its own; its
+  control poles are constrained as points. The **Arc 3P** tool draws a three-point
   arc and the **Centre Arc** tool draws one from a centre and two rims; a fillet
   makes one at a corner, and either is a real `Part.Arc` edge; the
   **Circle** tool draws a two-point circle, a real `Part.Circle` edge. An arc
@@ -1278,12 +2144,18 @@ drawing and crosses it out again.
   one extra control point a quarter turn round its rim, held there by its
   OnCircle row. Both move with their points; a `Radius` or `Diameter` holds
   their size, and either can be selected, locked and deleted.
+- There is no ellipse drawing tool and no radius or centre constraint for an
+  ellipse yet. Ellipses come from non-uniform scaling of a grouped circle or
+  arc; they can be selected, moved with their group, toggled as construction,
+  copied and deleted. Scaling refuses a group with a member constraint or
+  locked geometry, and factors must be greater than zero.
 - A circle's plane is fixed when it is drawn. Its three control points - the
   centre, the rim point and a point a quarter turn round the rim - show that
   plane in space, but moving them does not turn it: an `Angle` row turns a
   circle, and a Tangent pair pitches its shared plane with a drag. Its radius is
   the distance to its rim point, which a `Radius` or `Diameter` holds.
-- A Tangent joins two elements at a joint or on a circle, and makes two lines
+- A Tangent joins two elements at a joint or on a circle, adds one row at
+  every joint of a contiguous chain of segments and arcs, and makes two lines
   with no joint collinear. A remote arc is
   measured as its whole circle, so its touch point can be outside the drawn
   part. Two circles touch in one shared plane, and that plane turns with a drag
@@ -1293,8 +2165,8 @@ drawing and crosses it out again.
   A segment-and-arc pair with no joint is refused.
 - Segments are individual, not wires: branching is allowed, chains are not
   merged into a single `Part.Wire`.
-- Constraint buttons work on the current selection only; there is no constraint
-  icon overlay drawn in the 3D view.
+- Constraint toolbar buttons work on the current selection only; there is no
+  constraint icon overlay drawn in the 3D view.
 - A selection is a list of element indices, and an undo or a redo made elsewhere
   renumbers them: a selection made before one can name a different element than
   the one that was picked. Click the elements again after such an undo before
@@ -1302,12 +2174,37 @@ drawing and crosses it out again.
 - In the three-point Symmetric form the sketch origin can only be the point in
   the middle, not one of the two mirrored points: it is read as the symmetry
   point whenever it is selected, whatever order it was picked in. In the
-  two-point form the origin can be either of the mirrored pair.
+  two-point segment form the origin can be either of the mirrored pair. In the
+  axis form the origin cannot be selected, because it lies on every axis.
 - Construction geometry is scaffolding and stays out of the sketch's `Shape`, as
   in the 2D sketcher, but it has no `Edge<n>`/`Vertex<n>` name for other
   workbenches because those names are the shape's edges and vertices. The panel
   picks it, so it can still be selected, constrained and toggled back.
+- A helix mother path must be one contiguous chain of segments and arcs, open
+  or a circuit, or one circle. A closed helix needs a circuit or one circle,
+  the same start and end radius and condition, and a turn count that closes the
+  curve; its pitch is locked to those turn counts. Its one radius and one clock
+  angle can use expressions, but its pitch fields cannot. A closed helix with a
+  smooth seam is a periodic C2 B-spline; a
+  closed helix with a sharp seam corner keeps its corner. A helix is stored as
+  a sampled `Part.BSplineCurve` edge, so it is a real curve in the shape but not
+  an analytic helix primitive; the sampling is capped at 8192 points and 200
+  turns.
+- A helix is edited through its dialog, its helper points and its radial
+  construction lines; dragging an ungrouped helix curve itself does not move
+  it. Dragging a grouped helix or spiral curve moves its whole group. A
+  `ClockAngle` row holds the direction of a radial line, so dragging that
+  helper radially changes the radius while dragging it around the clock snaps
+  it to the constrained angle.
+- A helix or spiral joins a rigid group with its helper points, radial helper
+  lines and mother path or centre. Double-clicking a grouped helix or spiral
+  selects the whole group; double-clicking an ungrouped one opens its dialog.
+  A group dragged from the panel translates with the cursor; rotations and
+  tilts of a free group come from its constraints and from solving against
+  constrained members.
 
 ## License
 
-MIT for the code, see `LICENSE-Code`. Icons are part of the same license.
+MIT for the code, see `LICENSE-Code`. Icons borrowed from FreeCAD's Sketcher
+workbench keep their FreeCAD LGPL2+ metadata and license; the addon's own
+icons use the same MIT license as the code.

@@ -29,6 +29,19 @@ _ICONS = os.path.join(_ADDON_ROOT, "Resources", "Icons")
 CREATE_COMMAND = "Sketch3D_Create"
 EDIT_COMMAND = "Sketch3D_Edit"
 SHOW_PLANE_COMMAND = "Sketch3D_ShowPlane"
+HELIX_COMMAND = "Sketch3D_Helix"
+FILLET_COMMAND = "Sketch3D_Fillet"
+CHAMFER_COMMAND = "Sketch3D_Chamfer"
+EXTERNAL_COMMAND = "Sketch3D_ImportExternal"
+EXTERNAL_TOOL = "external"
+SILHOUETTE_COMMAND = "Sketch3D_CreateSilhouette"
+SILHOUETTE_TOOL = "silhouette"
+CONSTRUCTION_COMMAND = "Sketch3D_Construction"
+GROUP_COMMAND = "Sketch3D_Group"
+UNGROUP_COMMAND = "Sketch3D_Ungroup"
+SCALE_COMMAND = "Sketch3D_Scale"
+TRIMEX_COMMAND = "Sketch3D_Trimex"
+KNOT_COMMAND = "Sketch3D_Knot"
 
 #: Toolbar toggle per global plane, and the icon that carries that plane's colour.
 PLANE_COMMANDS = {
@@ -67,6 +80,98 @@ SNAP_TIPS = {
         "the last point picked or drawn, or of the sketch origin"
     ),
 }
+
+#: Element creation tools, in toolbar order, as ``(tool id, menu label, name)``.
+#: The command name is ``Sketch3D_<name>`` and the icon ``Sketch3D<name>.svg``:
+#: the 2D Sketcher's geometry icon, with a red, green and blue three-arrow 3D
+#: axes badge over it.
+TOOLS = (
+    ("polyline", "Polyline", "CreatePolyline"),
+    ("line", "Line", "CreateLine"),
+    ("arc", "Arc 3P", "CreateArc3P"),
+    ("arc_centre", "Centre Arc", "CreateArcCentre"),
+    ("circle", "Circle", "CreateCircle"),
+    ("circle3", "Circle 3P", "CreateCircle3P"),
+    ("point", "Point", "CreatePoint"),
+)
+TOOL_COMMANDS = {
+    tool: "Sketch3D_" + name for tool, _label, name in TOOLS
+}
+TOOL_ICONS = {
+    tool: "Sketch3D" + name + ".svg" for tool, _label, name in TOOLS
+}
+TOOL_LABELS = {tool: label for tool, label, _name in TOOLS}
+
+#: Fillet and Chamfer moved from the task panel to the geometry toolbar.  Like
+#: the element tools they are checkable and active while the panel is open;
+#: with two segments selected they act at once, otherwise they wait for two
+#: segment clicks.
+CORNER_COMMANDS = {"fillet": FILLET_COMMAND, "chamfer": CHAMFER_COMMAND}
+CORNER_ICONS = {
+    "fillet": "Sketch3DFillet.svg",
+    "chamfer": "Sketch3DChamfer.svg",
+}
+
+#: Constraint toolbar commands, one per entry of the panel's constraint tables:
+#: kind -> command name ``Sketch3D_Constrain<kind>``.  The point constraints
+#: toolbar holds the point based constraints (Distance/Length also measures a
+#: segment); the line constraints toolbar holds the element constraints.
+POINT_CONSTRAINT_COMMANDS = {
+    kind: "Sketch3D_Constrain" + kind
+    for kind, _label, _tip in taskpanel.POINT_CONSTRAINTS
+}
+LINE_CONSTRAINT_COMMANDS = {
+    kind: "Sketch3D_Constrain" + kind
+    for kind, _label, _tip in taskpanel.SEGMENT_CONSTRAINTS
+}
+CONSTRAINT_COMMANDS = {**POINT_CONSTRAINT_COMMANDS, **LINE_CONSTRAINT_COMMANDS}
+CONSTRAINT_ICONS = {
+    kind: "Sketch3DConstrain" + kind + ".svg" for kind in CONSTRAINT_COMMANDS
+}
+CONSTRAINT_SPECS = {
+    kind: (label, tip)
+    for kind, label, tip in (
+        taskpanel.POINT_CONSTRAINTS + taskpanel.SEGMENT_CONSTRAINTS
+    )
+}
+
+#: Tooltip of the Construction toggle, which shares the geometry toolbar.
+CONSTRUCTION_TIP = (
+    "Turn the selected points, segments, arcs, circles and helices into "
+    "construction geometry, or back. With nothing selected this is the drawing "
+    "mode: while "
+    "it is on, new points, segments, arcs and circles are construction "
+    "geometry. Construction geometry is drawn blue and dashed while the panel "
+    "is open, is solved and constrained like the rest, and stays out of the "
+    "sketch's shape, as in the 2D sketcher"
+)
+
+GROUP_TIP = (
+    "Bind the selected points, segments, arcs, circles, helices and spirals into "
+    "one rigid group. A helix or spiral brings its control points, radial helper "
+    "lines and mother path or centre into the group. Its elements keep their "
+    "relative positions, sizes and shapes, while the whole group stays free to "
+    "move and turn in 3D until constraints hold it. Grouped geometry is drawn "
+    "purple inside a dashed purple boundary."
+)
+UNGROUP_TIP = (
+    "Delete the boundaries of the groups the selection touches. "
+    "Every member of a touched group becomes independent geometry again."
+)
+TRIMEX_TIP = (
+    "Extend or trim an open line, arc or B-spline at one of its end points. "
+    "Select the element and its end point, or select just the end point. "
+    "Enter a positive length in the floating dialog to extend it "
+    "tangentially by that amount, or a negative length to trim it by that "
+    "amount. A live preview shows the result before you apply it"
+)
+KNOT_TIP = (
+    "Create a knot B-spline in free space, or edit the selected knot. Choose "
+    "a simple overhand knot or a Monkey's Fist, then give its tightness "
+    "factor, size and whether the ends are open. OK creates or updates the "
+    "knot in one undo step. Double-click a knot in the view or element list "
+    "to edit it"
+)
 
 #: FreeCAD's own view presets, used when the sketch plane is a world plane, so
 #: the result is exactly what the navigation cube calls Top, Front and Right.
@@ -292,6 +397,29 @@ def _sync_snap_buttons():
     _sync_toggle_buttons(SNAP_COMMANDS, lambda snap: mode == snap)
 
 
+def _sync_tool_buttons():
+    """Make the element, corner and import buttons show the running tool."""
+    panel = taskpanel.current_panel()
+    _sync_toggle_buttons(
+        {
+            **TOOL_COMMANDS,
+            **CORNER_COMMANDS,
+            EXTERNAL_TOOL: EXTERNAL_COMMAND,
+            SILHOUETTE_TOOL: SILHOUETTE_COMMAND,
+        },
+        lambda tool: panel is not None and panel.tool == tool,
+    )
+
+
+def _sync_construction_button():
+    """Make the Construction button show the panel's construction drawing mode."""
+    panel = taskpanel.current_panel()
+    _sync_toggle_buttons(
+        {True: CONSTRUCTION_COMMAND},
+        lambda _checked: panel is not None and panel.construction_mode,
+    )
+
+
 def set_snap_mode(mode):
     """Make every 3D sketch of the document snap to *mode*.
 
@@ -307,7 +435,6 @@ def set_snap_mode(mode):
         if is_sketch(obj):
             core.set_snap_mode(obj, mode)
     _sync_snap_buttons()
-    return True
     return True
 
 
@@ -363,6 +490,367 @@ class EditCommand:
 
     def Activated(self):
         edit_sketch()
+
+
+class HelixCommand:
+    """Create a helix or flat spiral, or edit the selected one.
+
+    The command belongs to the open sketch panel, like the plane and snap
+    toggles: with a contiguous path selected it makes a path helix, with one
+    point or nothing selected it makes a flat spiral, and with a helix selected
+    it reopens the edit dialog.
+    """
+
+    def GetResources(self):
+        return {
+            "MenuText": "Helix/Spiral",
+            "ToolTip": (
+                "Create a helix along a selected contiguous path, or a flat "
+                "spiral from a selected point or the origin. With a helix "
+                "selected, edit its hand, pitch, radii and end conditions."
+            ),
+            "Pixmap": os.path.join(_ICONS, "Sketch3DHelix.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.start_helix_tool()
+
+
+class CreateElementCommand:
+    """Toolbar toggle that starts one element creation tool in the panel.
+
+    The buttons used to live in the task panel and now sit on the geometry
+    toolbar.  A button stays pressed while its tool runs, and pressing it again
+    ends the tool, as the panel button did.
+    """
+
+    def __init__(self, tool):
+        self.tool = tool
+
+    def GetResources(self):
+        return {
+            "MenuText": TOOL_LABELS[self.tool],
+            "ToolTip": taskpanel.tool_tip(self.tool),
+            "Pixmap": os.path.join(_ICONS, TOOL_ICONS[self.tool]),
+            "Checkable": True,
+            # The tools draw into the sketch open in its task panel, and
+            # FreeCAD greys out commands without this flag while one is open.
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is None:
+            return
+        # FreeCAD passes the new checked state as *index*: make the panel tool
+        # match it.  Without it, fall back to the panel's own toggle.
+        if index is None:
+            panel._set_tool(self.tool)
+        elif index:
+            if panel.tool != self.tool:
+                panel._set_tool(self.tool)
+        elif panel.tool == self.tool:
+            panel._set_tool(self.tool)
+
+
+class CornerCommand:
+    """Toolbar toggle for Fillet or Chamfer, like the 2D sketcher's tools.
+
+    With two or more segments selected the command acts on the corner or the
+    whole chain at once.  With fewer it stays pressed while the panel waits
+    for the two segment clicks; pressing it again, Escape or a right click ends
+    it.  The button does not stay pressed after corners are shaped, so
+    FreeCAD's check mark is synced to the panel.
+    """
+
+    def __init__(self, tool):
+        self.tool = tool
+
+    def GetResources(self):
+        return {
+            "MenuText": taskpanel.CORNER_LABELS[self.tool],
+            "ToolTip": taskpanel.tool_tip(self.tool),
+            "Pixmap": os.path.join(_ICONS, CORNER_ICONS[self.tool]),
+            "Checkable": True,
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is None:
+            return
+        if index is None:
+            if panel.tool == self.tool:
+                panel._end_tool()
+            else:
+                panel.start_corner_tool(self.tool)
+        elif index:
+            if panel.tool != self.tool:
+                panel.start_corner_tool(self.tool)
+        elif panel.tool == self.tool:
+            panel._end_tool()
+        # A selection-first press has already finished the corner, and a
+        # cancelling press has ended the tool: show that on the button.
+        _sync_tool_buttons()
+
+
+class ImportExternalGeometryCommand:
+    """Toolbar toggle for importing real edges, face outlines and vertices.
+
+    With external geometry selected the command imports it at once and does
+    not stay pressed.  With nothing selected it stays pressed while the panel
+    waits for picks in the 3D view: FreeCAD's own selection chooses the real
+    edge, face or vertex, and the panel imports it.  A second press, Escape or
+    a right click ends the tool.  Whole solids and shells are refused.
+    """
+
+    def GetResources(self):
+        return {
+            "MenuText": "Import external geometry",
+            "ToolTip": taskpanel.tool_tip(EXTERNAL_TOOL),
+            "Pixmap": os.path.join(_ICONS, "Sketch3DExternal.svg"),
+            "Checkable": True,
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is None:
+            return
+        if index is None:
+            panel.start_external_geometry()
+        elif index:
+            if panel.tool != EXTERNAL_TOOL:
+                panel.start_external_geometry()
+        elif panel.tool == EXTERNAL_TOOL:
+            # The panel owns the cancel message and tool state; pressing the
+            # active button again is the same as starting it a second time.
+            panel.start_external_geometry()
+        # A selection-first press has already finished the import, and a
+        # cancelling press has ended the tool: show that on the button.
+        _sync_tool_buttons()
+
+
+class CreateSilhouetteCommand:
+    """Toolbar toggle for projecting selected solids and faces to a silhouette.
+
+    With solids or faces selected the command shows the silhouette preview at
+    once.  With nothing selected it stays pressed and waits for picks in the
+    3D view or the tree view.  A floating dialog lists every outline and hole
+    so each can be kept or rejected before finalization.  A second press,
+    Escape, a right click, Cancel or closing the dialog leaves the review
+    without adding geometry.
+    """
+
+    def GetResources(self):
+        return {
+            "MenuText": "Create silhouette",
+            "ToolTip": taskpanel.tool_tip(SILHOUETTE_TOOL),
+            "Pixmap": os.path.join(_ICONS, "Sketch3DSilhouette.svg"),
+            "Checkable": True,
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is None:
+            return
+        if index is None:
+            panel.start_silhouette()
+        elif index:
+            if panel.tool != SILHOUETTE_TOOL:
+                panel.start_silhouette()
+        elif panel.tool == SILHOUETTE_TOOL:
+            panel.start_silhouette()
+        # A selection-first press has already finished or cancelled the tool;
+        # show that on the button.
+        _sync_tool_buttons()
+
+
+class ConstraintCommand:
+    """Toolbar button that applies one constraint to the open panel's selection.
+
+    The button does not stay pressed: it acts once on the current selection and
+    reports the result in the panel's status line, like the old panel button.
+    """
+
+    def __init__(self, kind):
+        self.kind = kind
+
+    def GetResources(self):
+        label, tip = CONSTRAINT_SPECS[self.kind]
+        return {
+            "MenuText": label,
+            "ToolTip": tip,
+            "Pixmap": os.path.join(_ICONS, CONSTRAINT_ICONS[self.kind]),
+            # Constraints are applied while a sketch is being edited, and
+            # FreeCAD greys out commands without this flag while one is open.
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel._apply_constraint(self.kind)
+
+
+class ConstructionCommand:
+    """Toolbar toggle for construction geometry, like the 2D Sketcher's.
+
+    With a selection it turns the selected elements into construction geometry
+    or back, and the button keeps showing the drawing mode.  With nothing
+    selected it flips the drawing mode itself.
+    """
+
+    def GetResources(self):
+        return {
+            "MenuText": "Construction",
+            "ToolTip": CONSTRUCTION_TIP,
+            "Pixmap": os.path.join(_ICONS, "Sketch3DConstruction.svg"),
+            "Checkable": True,
+            # Construction is switched while a sketch is being edited, and
+            # FreeCAD greys out commands without this flag while one is open.
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self, index=None):
+        panel = taskpanel.current_panel()
+        if panel is None:
+            return
+        # FreeCAD passes the new checked state of the toggle as *index*.  With
+        # nothing selected that is the drawing mode; with a selection it is
+        # left to the selection toggle and the sync below puts the check mark
+        # back on the drawing mode.
+        panel._construction_clicked(index)
+        _sync_construction_button()
+
+
+class GroupCommand:
+    """Toolbar button that binds the selected geometry into one rigid group."""
+
+    def GetResources(self):
+        return {
+            "MenuText": "Group",
+            "ToolTip": GROUP_TIP,
+            "Pixmap": os.path.join(_ICONS, "Sketch3DGroup.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.group_selection()
+
+
+class ScaleCommand:
+    """Toolbar button that opens the floating Scale dialog for a selection."""
+
+    def GetResources(self):
+        return {
+            "MenuText": "Scale",
+            "ToolTip": (
+                "Scale the selected geometry about an anchor point, uniformly "
+                "or by separate X, Y and Z factors, with a live preview. "
+                "Any rigid group it touches scales whole"
+            ),
+            "Pixmap": os.path.join(_ICONS, "Sketch3DScale.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.scale_selection()
+
+
+class TrimexCommand:
+    """Toolbar button that opens the floating 3D Trimex dialog for a selection."""
+
+    def GetResources(self):
+        return {
+            "MenuText": "3D Trimex",
+            "ToolTip": TRIMEX_TIP,
+            "Pixmap": os.path.join(_ICONS, "Sketch3DTrimex.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.trimex_selection()
+
+
+class KnotCommand:
+    """Toolbar button that opens the floating 3D Knot dialog."""
+
+    def GetResources(self):
+        return {
+            "MenuText": "3D Knot",
+            "ToolTip": KNOT_TIP,
+            "Pixmap": os.path.join(_ICONS, "Sketch3DKnot.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.start_knot_tool()
+
+
+class UngroupCommand:
+    """Toolbar button that deletes the group boundaries a selection touches."""
+
+    def GetResources(self):
+        return {
+            "MenuText": "Ungroup",
+            "ToolTip": UNGROUP_TIP,
+            "Pixmap": os.path.join(_ICONS, "Sketch3DUngroup.svg"),
+            "CmdType": "ForEdit",
+        }
+
+    def IsActive(self):
+        return taskpanel.current_panel() is not None
+
+    def Activated(self):
+        panel = taskpanel.current_panel()
+        if panel is not None:
+            panel.ungroup_selection()
 
 
 class PlaneToggleCommand:
@@ -486,8 +974,8 @@ class ShowPlaneCommand:
         return {
             "MenuText": "Show plane",
             "ToolTip": (
-                "Show or hide the working plane: the sketch plane, its grid, "
-                "and the world plane it lies on"
+                "Show or hide the working plane: the sketch plane and its grid. "
+                "The XY, XZ and YZ buttons control the world planes separately"
             ),
             "Pixmap": os.path.join(_ICONS, "Sketch3DShowPlane.svg"),
             "Checkable": True,
@@ -515,6 +1003,24 @@ class ShowPlaneCommand:
 
 
 FreeCADGui.addCommand(SHOW_PLANE_COMMAND, ShowPlaneCommand())
+FreeCADGui.addCommand(HELIX_COMMAND, HelixCommand())
+FreeCADGui.addCommand(EXTERNAL_COMMAND, ImportExternalGeometryCommand())
+FreeCADGui.addCommand(SILHOUETTE_COMMAND, CreateSilhouetteCommand())
+FreeCADGui.addCommand(CONSTRUCTION_COMMAND, ConstructionCommand())
+FreeCADGui.addCommand(GROUP_COMMAND, GroupCommand())
+FreeCADGui.addCommand(UNGROUP_COMMAND, UngroupCommand())
+FreeCADGui.addCommand(SCALE_COMMAND, ScaleCommand())
+FreeCADGui.addCommand(TRIMEX_COMMAND, TrimexCommand())
+FreeCADGui.addCommand(KNOT_COMMAND, KnotCommand())
+for _tool, _command_name in TOOL_COMMANDS.items():
+    FreeCADGui.addCommand(_command_name, CreateElementCommand(_tool))
+del _tool, _command_name
+for _tool, _command_name in CORNER_COMMANDS.items():
+    FreeCADGui.addCommand(_command_name, CornerCommand(_tool))
+del _tool, _command_name
+for _kind, _command_name in CONSTRAINT_COMMANDS.items():
+    FreeCADGui.addCommand(_command_name, ConstraintCommand(_kind))
+del _kind, _command_name
 FreeCADGui.addCommand(CREATE_COMMAND, CreateCommand())
 FreeCADGui.addCommand(EDIT_COMMAND, EditCommand())
 FreeCADGui.addCommand(PLANE_COMMANDS["XY"], PlaneXYCommand())

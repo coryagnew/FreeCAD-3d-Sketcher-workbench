@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Coincident</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 11 H40" fill="none" stroke="#1b222c" stroke-width="9.9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M6 11 H40" fill="none" stroke="#d63c2f" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M23 34 V27" fill="none" stroke="#1b222c" stroke-width="8.9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M23 34 V27" fill="none" stroke="#d63c2f" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <g transform="translate(23 18.5) rotate(-90)">
+      <polygon points="0,0 -9.5,-5.4 -9.5,5.4" fill="#d63c2f" stroke="#1b222c" stroke-width="3.2" stroke-linejoin="round"/>
+    </g>
+    <circle cx="23" cy="11" r="5.2" fill="#42b657" stroke="#123d1b" stroke-width="3"/>
+    <circle cx="21.54" cy="9.44" r="1.40" fill="#eaffed" opacity="0.75"/>
+    <circle cx="23" cy="41.5" r="4.5" fill="#42b657" stroke="#123d1b" stroke-width="3"/>
+    <circle cx="21.74" cy="40.15" r="1.22" fill="#eaffed" opacity="0.75"/>
+  </g>
+  <!-- 3D Sketch: 3D triad badge overlay -->
+  <defs>
+    <linearGradient id="triBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e6f7ff"/>
+      <stop offset="0.45" stop-color="#7cc9f7"/>
+      <stop offset="1" stop-color="#1e78cf"/>
+    </linearGradient>
+    <linearGradient id="triRed" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffe0dc"/>
+      <stop offset="0.45" stop-color="#ff8a7d"/>
+      <stop offset="1" stop-color="#c9342a"/>
+    </linearGradient>
+    <linearGradient id="triGreen" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e3ffe6"/>
+      <stop offset="0.45" stop-color="#7fdd8c"/>
+      <stop offset="1" stop-color="#1d9640"/>
+    </linearGradient>
+  </defs>
+  <g id="sk3d-triad" transform="translate(47 50)" stroke-linejoin="round" stroke-linecap="round">
+    <g transform="rotate(-90)">
+      <path d="M1.50 -3.28 H8.64 V-7.26 L17.28 0 L8.64 7.26 V3.28 H1.50 Q0.00 3.28 0.00 2.08 V-2.08 Q0.00 -3.28 1.50 -3.28 Z" fill="url(#triBlue)" stroke="#151819" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M2.50 -1.48 H7.44" fill="none" stroke="#ffffff" stroke-width="0.96" opacity="0.8" stroke-linecap="round"/>
+    </g>
+    <g transform="rotate(150)">
+      <path d="M1.50 -2.98 H7.83 V-6.58 L15.66 0 L7.83 6.58 V2.98 H1.50 Q0.00 2.98 0.00 1.78 V-1.78 Q0.00 -2.98 1.50 -2.98 Z" fill="url(#triRed)" stroke="#151819" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M2.50 -1.34 H6.63" fill="none" stroke="#ffffff" stroke-width="0.96" opacity="0.8" stroke-linecap="round"/>
+    </g>
+    <g transform="rotate(30)">
+      <path d="M1.50 -2.98 H7.83 V-6.58 L15.66 0 L7.83 6.58 V2.98 H1.50 Q0.00 2.98 0.00 1.78 V-1.78 Q0.00 -2.98 1.50 -2.98 Z" fill="url(#triGreen)" stroke="#151819" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M2.50 -1.34 H6.63" fill="none" stroke="#ffffff" stroke-width="0.96" opacity="0.8" stroke-linecap="round"/>
+    </g>
+    <circle cx="0" cy="0" r="2.92" fill="#f4f9ff" stroke="#151819" stroke-width="1.75"/>
+    <circle cx="-0.54" cy="-0.54" r="0.97" fill="#ffffff" opacity="0.9"/>
+  </g>
+</svg>

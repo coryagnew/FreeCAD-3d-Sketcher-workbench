@@ -4,9 +4,9 @@
   <name>Sketch3D</name>
   <description>Adds a 3D sketch workbench: draw points, segments, arcs and circles in space and constrain them in three dimensions, against a visible sketch plane with its own origin, while the 3D view and its navigation cube stay usable.</description>
   <version>0.16.0</version>
-  <date>2026-12-10</date>
+  <date>2026-12-20</date>
 
-  <maintainer email="no-one@freecad.org">No current maintainer</maintainer>
+  <maintainer email="CoryAgnew103@gmail.com">Cory Agnew</maintainer>
 
   <license file="LICENSE-Code">MIT</license>
 

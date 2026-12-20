@@ -2,7 +2,7 @@
 
 Run it with FreeCAD's own interpreter:
 
-    "C:\\Program Files\\FreeCAD 1.2\\bin\\FreeCADCmd.exe" tests/test_document.py
+    "<FreeCAD install>/bin/FreeCADCmd.exe" tests/test_document.py
 
 Nothing here needs the GUI, so it also checks that the saved file keeps its
 constraints across a save/reload (the constraint list is a ``PropertyPythonObject``).
@@ -35,7 +35,7 @@ import freecad as _freecad_namespace  # noqa: E402
 # namespace package; do the same so the test finds the addon without installing it.
 _freecad_namespace.__path__.append(os.path.join(_ADDON_ROOT, "freecad"))
 
-from freecad.Sketch3D import core, geometry, nodes  # noqa: E402
+from freecad.Sketch3D import core, geometry, helix, nodes  # noqa: E402
 
 # The value each dialog starts on lives in FreeCAD's preferences.  Keep the tests
 # in their own group, so they neither read nor change the user's own settings.
@@ -101,30 +101,83 @@ def test_the_document_restore_asks_for_its_view_back():
     App.closeDocument(document.Name)
 
 
+def test_saved_legacy_imported_lock_flags_migrate_to_unlockable_rows():
+    """Restore turns permanent imported flags into visible Lock rows."""
+    document = App.newDocument("sketch3d_restore_imported_lock")
+    sketch = core.create(document)
+    original_restore = core._restore_view_provider
+    core._restore_view_provider = lambda obj: None
+    try:
+        line = Part.makeLine(App.Vector(0, 0, 0), App.Vector(10, 0, 0))
+        core.import_external_geometry(sketch, [line])
+        # Simulate a file from before visible Lock rows: no rows, legacy flags.
+        core._set_constraints(sketch, [])
+        sketch.addProperty(
+            "App::PropertyBoolList", "ImportedLockPoints", "Sketch", "legacy flags"
+        )
+        sketch.ImportedLockPoints = [True, True]
+        sketch.SolverMessage = "No constraints yet: 3 degree(s) of freedom left."
+        sketch.Proxy.onDocumentRestored(sketch)
+        assert list(sketch.ImportedLockPoints) == []
+        rows = core.constraints_of(sketch)
+        assert len(rows) == 1 and rows[0]["type"] == "Lock", rows
+        assert rows[0]["refs"] == [0, 1], rows
+        assert core.locked_points(sketch) == {0, 1}
+        assert (
+            "All 1 constraint(s) satisfied" in sketch.SolverMessage
+        ), sketch.SolverMessage
+
+        # Unlock one end: the other stays pinned, and the free end edits.
+        count, locked = core.toggle_lock(sketch, points=[0])
+        assert (count, locked) == (1, False), (count, locked)
+        assert core.locked_points(sketch) == {1}
+        rows = core.constraints_of(sketch)
+        assert len(rows) == 1 and rows[0]["refs"] == [1], rows
+        core.set_point(sketch, 0, (49, 3, 0))
+        assert tuple(sketch.Points[0])[:2] == (49.0, 3.0), tuple(sketch.Points[0])
+        core.set_point(sketch, 1, (99, 0, 0))
+        assert tuple(sketch.Points[1])[:2] == (10.0, 0.0), tuple(sketch.Points[1])
+    finally:
+        core._restore_view_provider = original_restore
+        App.closeDocument(document.Name)
+
+
 def test_the_last_values_are_kept_for_every_sketch():
-    """A size typed once is the next dialog's start, in any sketch and file."""
+    """A fillet or chamfer size typed once is the next dialog's start."""
     document = App.newDocument("sketch3d_last_values")
     core.create(document)
     core.create(document, origin=(0, 0, 50))
 
     core.set_last_value("Fillet", 3.5)
-    core.set_last_value("Distance", 12.0)
+    core.set_last_value("Chamfer", 2.25)
     assert core.last_value("Fillet") == 3.5, core.last_value("Fillet")
-    assert core.last_value("Distance") == 12.0, core.last_value("Distance")
+    assert core.last_value("Chamfer") == 2.25, core.last_value("Chamfer")
+    # Distance, Radius and Diameter are measured as-is, so they are never
+    # remembered sizes.
+    assert core.set_last_value("Distance", 12.0) is None
+    assert core.set_last_value("Radius", 5.0) is None
+    assert core.set_last_value("Diameter", 8.0) is None
+    assert core.last_value("Distance") is None
     assert core.last_value("Radius") is None
+    assert core.last_value("Diameter") is None
 
     # The values sit in FreeCAD's preferences, so a restart keeps them.
     group = App.ParamGet(core.LAST_VALUES_PATH)
     assert abs(group.GetFloat("Fillet", 0.0) - 3.5) < 1e-12
 
     # A number that is not a size is no starting value: the dialog falls back.
-    assert core.set_last_value("Radius", 0.0) is None
-    assert core.set_last_value("Diameter", float("nan")) is None
-    assert core.last_value("Radius") is None
-    assert core.last_value("Diameter") is None
+    assert core.set_last_value("Fillet", 0.0) is None
+    assert core.set_last_value("Chamfer", float("nan")) is None
+    assert core.last_value("Fillet") == 3.5, core.last_value("Fillet")
+    assert core.last_value("Chamfer") == 2.25, core.last_value("Chamfer")
 
+    # Values older versions kept for Distance, Radius and Diameter are cleared.
+    for key, value in (("Distance", 12.0), ("Radius", 5.0), ("Diameter", 8.0)):
+        group.SetFloat(key, value)
     core.forget_last_values()
     assert core.last_value("Fillet") is None
+    for key in ("Distance", "Radius", "Diameter"):
+        assert abs(group.GetFloat(key, 0.0)) < 1e-12, key
     App.closeDocument(document.Name)
 
 
@@ -283,6 +336,7 @@ def test_off_plane_points_are_allowed():
 def test_over_constrained_reports_without_moving_geometry_wildly():
     doc = App.newDocument("sketch3d_conflict")
     sketch = core.create(doc)
+    core.set_auto_remove_redundants(sketch, False)
     first = core.add_point(sketch, (0, 0, 0))
     second = core.add_point(sketch, (1, 0, 0))
     core.add_constraint(sketch, {"type": "Lock", "refs": [first], "value": [0, 0, 0]})
@@ -310,24 +364,25 @@ def test_auto_remove_redundants_drops_a_constraint_the_sketch_holds():
     core.add_constraint(sketch, {"type": "Lock", "refs": [first], "value": [0, 0, 0]})
     core.add_constraint(sketch, {"type": "Lock", "refs": [second], "value": [3, 4, 0]})
     assert core.solve(sketch)["ok"]
-    assert not core.auto_remove_redundants(sketch)
-    assert not sketch.AutoRemoveRedundants
-
-    distance = {"type": "Distance", "refs": [first, second], "value": 5.0}
-    assert core.add_constraint(sketch, distance) == 2
-    assert len(core.constraints_of(sketch)) == 3
-
-    # Turned on, the same row is the one that gives way: the two locks already
-    # hold the distance.
-    core.set_auto_remove_redundants(sketch, True)
+    assert core.auto_remove_redundants(sketch)
     assert sketch.AutoRemoveRedundants
+
+    # On by default, the new row is the one that gives way: the two locks
+    # already hold the distance.
+    distance = {"type": "Distance", "refs": [first, second], "value": 5.0}
     assert core.add_constraint(sketch, distance) is None
-    assert len(core.constraints_of(sketch)) == 3
+    assert len(core.constraints_of(sketch)) == 2
     report = core.solve(sketch)
     assert report["ok"], report
     assert "One redundant constraint was removed." in sketch.SolverMessage, (
         sketch.SolverMessage
     )
+
+    # Turned off, the row is kept even though the two locks hold it.
+    core.set_auto_remove_redundants(sketch, False)
+    assert not sketch.AutoRemoveRedundants
+    assert core.add_constraint(sketch, distance) == 2
+    assert len(core.constraints_of(sketch)) == 3
     App.closeDocument(document.Name)
 
 
@@ -398,7 +453,7 @@ def test_a_fillet_keeps_its_rows_with_auto_remove_on():
     core.add_segment(sketch, corner, last)
     core.set_auto_remove_redundants(sketch, True)
 
-    ok, message = core.fillet_corner(sketch, 0, 1, 2.0)
+    ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
     assert ok, message
     assert "redundant" not in message.lower(), message
     # The radius, the two tangents and the arc middle, all kept.
@@ -476,11 +531,8 @@ def test_points_are_ten_pixels_across():
 def test_plane_is_not_rebuilt_for_geometry_changes():
     """A drag moves points on every mouse event: the plane must not follow."""
     builder = nodes.SketchNodes()
-    builder.update(points=[(0, 0, 0)], segments=[], plane_size=80, grid_spacing=10)
-    assert builder.plane_rebuilds == 1, builder.plane_rebuilds
-
     builder.update(
-        points=[(0, 0, 0), (10, 0, 0)], segments=[(0, 1)], plane_size=80, grid_spacing=10
+        points=[(0, 0, 0)], segments=[], plane_size=80, grid_spacing=10, editing=True
     )
     assert builder.plane_rebuilds == 1, builder.plane_rebuilds
 
@@ -489,12 +541,28 @@ def test_plane_is_not_rebuilt_for_geometry_changes():
         segments=[(0, 1)],
         plane_size=80,
         grid_spacing=10,
+        editing=True,
+    )
+    assert builder.plane_rebuilds == 1, builder.plane_rebuilds
+
+    builder.update(
+        points=[(0, 0, 0), (10, 0, 0)],
+        segments=[(0, 1)],
+        plane_size=80,
+        grid_spacing=10,
+        editing=True,
         selected_points=[1],
         selected_segments=[0],
     )
     assert builder.plane_rebuilds == 1, builder.plane_rebuilds
 
-    builder.update(points=[(0, 0, 0)], segments=[], plane_size=80, show_plane=False)
+    builder.update(
+        points=[(0, 0, 0)],
+        segments=[],
+        plane_size=80,
+        editing=True,
+        show_plane=False,
+    )
     assert builder.plane_rebuilds == 2, builder.plane_rebuilds
 
 
@@ -653,9 +721,10 @@ def test_global_planes_and_distance_marks():
     )
     # Three global planes, each a grid plus its outline.
     assert builder.global_root.getNumChildren() == 6, builder.global_root.getNumChildren()
-    # The sketch plane lies on XY, so that coloured grid stands in for its own
-    # surface; the origin triad has a layer of its own.
-    assert builder.plane_root.getNumChildren() == 0, builder.plane_root.getNumChildren()
+    # The sketch on XY still draws its own working plane, separate from the
+    # coloured world plane that shares its place; the origin triad has a layer
+    # of its own.
+    assert builder.plane_root.getNumChildren() == 2, builder.plane_root.getNumChildren()
     assert builder.axis_root.getNumChildren() == 1, builder.axis_root.getNumChildren()
     # A drop line plus the two tick lines at its foot.
     assert builder.constraints_root.getNumChildren() == 3, (
@@ -692,6 +761,70 @@ def test_global_planes_and_distance_marks():
         points=[(0, 0, 10)], segments=[], show_global_planes=False, editing=True
     )
     assert builder.global_root.getNumChildren() == 0
+
+
+def test_the_working_plane_and_the_world_planes_are_separate():
+    """Each switch controls its own planes, and their grids do not share a line."""
+    builder = nodes.SketchNodes()
+    builder.update(
+        points=[],
+        segments=[],
+        plane_size=100,
+        grid_spacing=10,
+        editing=True,
+    )
+    # Both the coloured XY world plane and the sketch's own working plane draw.
+    assert builder.global_root.getNumChildren() == 6, builder.global_root.getNumChildren()
+    assert builder.plane_root.getNumChildren() == 2, builder.plane_root.getNumChildren()
+    # Over a visible world plane the working grid is dashed, so both stay seen.
+    assert collect_patterns(builder.plane_root) == [0x3333, 0x3333], collect_patterns(
+        builder.plane_root
+    )
+
+    # Hiding the working plane leaves all three world planes alone.
+    builder.update(
+        points=[],
+        segments=[],
+        plane_size=100,
+        grid_spacing=10,
+        editing=True,
+        working_plane=False,
+    )
+    assert builder.global_root.getNumChildren() == 6, builder.global_root.getNumChildren()
+    assert builder.plane_root.getNumChildren() == 0, builder.plane_root.getNumChildren()
+
+    # Hiding the world XY plane leaves the working plane and its style alone.
+    builder.update(
+        points=[],
+        segments=[],
+        plane_size=100,
+        grid_spacing=10,
+        editing=True,
+        plane_visibility={"XY": False},
+    )
+    assert builder.global_root.getNumChildren() == 4, builder.global_root.getNumChildren()
+    assert builder.plane_root.getNumChildren() == 2, builder.plane_root.getNumChildren()
+    assert collect_patterns(builder.plane_root) == [0x3333, 0x3333], collect_patterns(
+        builder.plane_root
+    )
+
+    # The world plane grids leave their borders and axes to their own lines.
+    root = builder.global_root
+    for plane_index in range(0, root.getNumChildren(), 2):
+        grid = root.getChild(plane_index)  # grid first, outline second
+        coords = collect_coordinates(grid)
+        assert coords, "a world plane grid is missing"
+        # No grid point sits on a world axis (two or more coordinates zero).
+        for point in coords:
+            assert sum(1 for value in point if abs(value) < 1e-9) <= 1, point
+        # No grid segment lies along the edge of its plane.
+        for start, end in zip(coords[0::2], coords[1::2]):
+            delta = [end[axis] - start[axis] for axis in range(3)]
+            assert max(abs(value) for value in delta) > 1e-9, (start, end)
+            fixed = [axis for axis in range(3) if abs(delta[axis]) < 1e-9]
+            for axis in fixed:
+                assert abs(abs(start[axis]) - 50.0) > 1e-6, (start, end)
+
 
 
 def test_a_sketch_plane_distance_draws_a_drop_line():
@@ -1039,6 +1172,7 @@ def test_plane_is_drawn_without_an_opaque_face():
 def test_find_constraints_matches_the_kind_and_the_points():
     document = App.newDocument("find_constraints")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     first = core.add_point(sketch, (0, 0, 0))
     second = core.add_point(sketch, (10, 0, 0))
     core.add_constraint(
@@ -1063,6 +1197,7 @@ def test_find_constraints_matches_the_kind_and_the_points():
 def test_set_plane_distance_keeps_one_and_reports_its_row():
     document = App.newDocument("set_plane_distance")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     first = core.add_point(sketch, (0, 0, 0))
     second = core.add_point(sketch, (10, 0, 0))
     core.add_constraint(
@@ -1089,10 +1224,45 @@ def test_set_plane_distance_keeps_one_and_reports_its_row():
     App.closeDocument(document.Name)
 
 
+def test_set_plane_distances_holds_every_point_at_one_value():
+    document = App.newDocument("set_plane_distances")
+    sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
+    for position in ((0, 0, 0), (10, 0, 0), (0, 5, 5)):
+        core.add_point(sketch, position)
+    core.add_constraint(
+        sketch, {"type": "PlaneDistanceXY", "refs": [0], "value": 5.0}
+    )
+    core.add_constraint(
+        sketch, {"type": "PlaneDistanceXY", "refs": [0], "value": -5.0}
+    )
+    core.add_constraint(
+        sketch, {"type": "PlaneDistanceXZ", "refs": [2], "value": 2.0}
+    )
+
+    assert core.set_plane_distances(sketch, "PlaneDistanceXY", [0, 1, 2, 0, 99], 3.0) == 3
+    assert core.set_plane_distances(sketch, "Bogus", [0, 1], 3.0) == 0
+    constraints = core.constraints_of(sketch)
+    assert constraints == [
+        {"type": "PlaneDistanceXY", "refs": [0], "value": 3.0},
+        {"type": "PlaneDistanceXZ", "refs": [2], "value": 2.0},
+        {"type": "PlaneDistanceXY", "refs": [1], "value": 3.0},
+        {"type": "PlaneDistanceXY", "refs": [2], "value": 3.0},
+    ], constraints
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    for index in range(3):
+        point = tuple(sketch.Points[index])
+        assert abs(point[2] - 3.0) < 1e-6, (index, point)
+    assert abs(tuple(sketch.Points[2])[1] - 2.0) < 1e-6, tuple(sketch.Points[2])
+    App.closeDocument(document.Name)
+
+
 def test_set_plane_distance_keeps_the_row_it_is_given():
     """The list editor keeps the row that was edited, wherever it sits."""
     document = App.newDocument("set_plane_distance_keep")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     first = core.add_point(sketch, (0, 0, 0))
     core.add_constraint(
         sketch, {"type": "PlaneDistanceXY", "refs": [first], "value": 5.0}
@@ -1201,6 +1371,15 @@ def test_single_wire_joins_a_tangent_chain_and_its_binder():
     assert len(sketch.Shape.Wires) == 1, sketch.Shape.Wires
     assert sketch.Shape.isValid()
     assert sketch.SingleWireStatus == "one wire (3 edges)", sketch.SingleWireStatus
+    assert abs(float(sketch.SingleWireLength) - 30.0) < 1e-6, sketch.SingleWireLength
+    assert sketch.getEditorMode("SingleWireLength") == ["ReadOnly"], (
+        sketch.getEditorMode("SingleWireLength")
+    )
+    length_status = sketch.getPropertyStatus("SingleWireLength")
+    assert "ReadOnly" in length_status and "NoRecompute" in length_status, (
+        length_status
+    )
+    assert "Hidden" not in length_status, length_status
 
     # The mirror keeps element order, so Edge<n> names the same element there.
     carrier = core.shape_carrier(sketch)
@@ -1222,8 +1401,40 @@ def test_single_wire_joins_a_tangent_chain_and_its_binder():
         document.recompute()
         assert sketch.Shape.ShapeType == "Compound", sketch.Shape
         assert sketch.SingleWireStatus == "", sketch.SingleWireStatus
+        assert abs(float(sketch.SingleWireLength)) < 1e-9, sketch.SingleWireLength
 
     App.closeDocument(document.Name)
+
+
+def test_a_saved_single_wire_fills_in_a_missing_length_property():
+    """A file saved before SingleWireLength existed gets its wire length."""
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_single_wire_length.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    document = App.newDocument("single_wire_length_restore")
+    sketch = core.create(document)
+    for x in (0, 10, 20, 30):
+        core.add_point(sketch, (x, 0, 0))
+    for index in range(3):
+        core.add_segment(sketch, index, index + 1)
+    sketch.SingleWire = True
+    document.recompute()
+    assert abs(float(sketch.SingleWireLength) - 30.0) < 1e-6
+    # Simulate a file saved before the length property was added.
+    sketch.removeProperty("SingleWireLength")
+    assert not hasattr(sketch, "SingleWireLength")
+    document.saveAs(path)
+    App.closeDocument(document.Name)
+
+    reopened = App.openDocument(path)
+    restored = reopened.getObject("Sketch3D")
+    assert restored is not None
+    assert restored.SingleWireStatus == "one wire (3 edges)", restored.SingleWireStatus
+    assert abs(float(restored.SingleWireLength) - 30.0) < 1e-6, (
+        restored.SingleWireLength
+    )
+    App.closeDocument(reopened.Name)
+    os.remove(path)
 
 
 def test_a_single_wire_is_one_sweep_path():
@@ -1308,11 +1519,12 @@ def test_single_wire_refuses_a_branch():
         sketch.SingleWireStatus
     )
     assert "branch" in sketch.SingleWireStatus, sketch.SingleWireStatus
+    assert abs(float(sketch.SingleWireLength)) < 1e-9, sketch.SingleWireLength
     App.closeDocument(document.Name)
 
 
-def test_single_wire_refuses_a_corner_that_is_not_tangent():
-    """A right angle is one joint, but the two edges do not run on smoothly."""
+def test_single_wire_joins_a_corner_that_is_not_tangent():
+    """A right angle is one joint, so the two edges make one wire."""
     document = App.newDocument("single_wire_corner")
     sketch = core.create(document)
     first = core.add_point(sketch, (0, 0, 0))
@@ -1323,9 +1535,66 @@ def test_single_wire_refuses_a_corner_that_is_not_tangent():
     sketch.SingleWire = True
     document.recompute()
 
-    assert sketch.Shape.ShapeType == "Compound", sketch.Shape
+    assert sketch.Shape.ShapeType == "Wire", sketch.Shape
     assert len(sketch.Shape.Edges) == 2, sketch.Shape.Edges
-    assert "not tangent" in sketch.SingleWireStatus, sketch.SingleWireStatus
+    assert sketch.Shape.isValid()
+    assert not sketch.Shape.isClosed()
+    assert sketch.SingleWireStatus == "one wire (2 edges)", sketch.SingleWireStatus
+    assert abs(float(sketch.SingleWireLength) - 20.0) < 1e-6, sketch.SingleWireLength
+    App.closeDocument(document.Name)
+
+
+def test_single_wire_joins_a_non_tangent_arc_in_reverse_order():
+    """Straight arms meet a reversed arc at sharp corners in one wire."""
+    document = App.newDocument("single_wire_corner_arc")
+    sketch = core.create(document)
+    start = core.add_point(sketch, (0, 0, 0))
+    arc_start = core.add_point(sketch, (10, 0, 0))
+    arc_middle = core.add_point(sketch, (15, 5, 0))
+    arc_end = core.add_point(sketch, (20, 0, 0))
+    after = core.add_point(sketch, (30, 0, 0))
+    core.add_segment(sketch, start, arc_start)
+    # Store the arc backwards so the chain has to reverse it at the joint.
+    core.add_arc(sketch, arc_end, arc_middle, arc_start)
+    core.add_segment(sketch, arc_end, after)
+    sketch.SingleWire = True
+    document.recompute()
+
+    assert sketch.Shape.ShapeType == "Wire", sketch.Shape
+    assert len(sketch.Shape.Edges) == 3, sketch.Shape.Edges
+    assert any(
+        isinstance(edge.Curve, Part.Circle) for edge in sketch.Shape.Edges
+    ), sketch.Shape.Edges
+    assert sketch.Shape.isValid()
+    assert not sketch.Shape.isClosed()
+    assert sketch.SingleWireStatus == "one wire (3 edges)", sketch.SingleWireStatus
+    expected = 20.0 + math.pi * 5.0
+    assert abs(float(sketch.SingleWireLength) - expected) < 1e-6, (
+        sketch.SingleWireLength,
+        expected,
+    )
+    App.closeDocument(document.Name)
+
+
+def test_single_wire_closes_a_non_tangent_loop():
+    """Four lines with sharp corners make one closed wire."""
+    document = App.newDocument("single_wire_rectangle")
+    sketch = core.create(document)
+    corners = [
+        core.add_point(sketch, point)
+        for point in ((0, 0, 0), (10, 0, 0), (10, 5, 0), (0, 5, 0))
+    ]
+    for index in range(4):
+        core.add_segment(sketch, corners[index], corners[(index + 1) % 4])
+    sketch.SingleWire = True
+    document.recompute()
+
+    assert sketch.Shape.ShapeType == "Wire", sketch.Shape
+    assert len(sketch.Shape.Edges) == 4, sketch.Shape.Edges
+    assert sketch.Shape.isValid()
+    assert sketch.Shape.isClosed()
+    assert sketch.SingleWireStatus == "one wire (4 edges)", sketch.SingleWireStatus
+    assert abs(float(sketch.SingleWireLength) - 30.0) < 1e-6, sketch.SingleWireLength
     App.closeDocument(document.Name)
 
 
@@ -1370,6 +1639,11 @@ def test_single_wire_joins_a_tangent_arc():
         isinstance(edge.Curve, Part.Circle) for edge in sketch.Shape.Edges
     ), sketch.Shape.Edges
     assert not sketch.Shape.isClosed()
+    expected = 10.0 + math.pi * 10.0 / 2.0 + 10.0
+    assert abs(float(sketch.SingleWireLength) - expected) < 1e-6, (
+        sketch.SingleWireLength,
+        expected,
+    )
     App.closeDocument(document.Name)
 
 
@@ -1424,6 +1698,9 @@ def test_single_wire_takes_one_circle_by_itself():
     assert sketch.Shape.ShapeType == "Wire", sketch.Shape
     assert len(sketch.Shape.Edges) == 1, sketch.Shape.Edges
     assert sketch.Shape.isClosed()
+    assert abs(float(sketch.SingleWireLength) - 2.0 * math.pi * 5.0) < 1e-6, (
+        sketch.SingleWireLength
+    )
 
     # A second circle is a second closed chain, so the shape stays a compound.
     other_centre = core.add_point(sketch, (20, 0, 0))
@@ -1432,6 +1709,7 @@ def test_single_wire_takes_one_circle_by_itself():
     document.recompute()
     assert sketch.Shape.ShapeType == "Compound", sketch.Shape
     assert len(sketch.Shape.Edges) == 2, sketch.Shape.Edges
+    assert abs(float(sketch.SingleWireLength)) < 1e-9, sketch.SingleWireLength
     App.closeDocument(document.Name)
 
 
@@ -1693,20 +1971,49 @@ def test_construction_geometry_is_drawn_blue_and_dashed():
         builder.geometry_root
     )
 
-    # The fully constrained green takes the profile, never the scaffolding.
+    # Fixed profile geometry turns green.  Construction edges keep their plain
+    # blue dashes even when fixed, with no green line along them; a fixed
+    # construction point keeps a blue dot inside a larger green one.
     builder.update(
         points=[(0, 0, 0), (10, 0, 0), (0, 10, 0)],
         segments=[(0, 1), (0, 2)],
         construction_points=[1],
         construction_segments=[1],
-        fully_constrained=True,
+        fixed_points=[0, 1, 2],
+        fixed_segments=[0, 1],
         editing=True,
     )
     colours = collect_colors(builder.geometry_root)
+    assert len(colours) == 5, colours
     assert close_color(colours[0], nodes.CONSTRAINED_COLOR), colours
     assert close_color(colours[1], nodes.CONSTRUCTION_COLOR), colours
     assert close_color(colours[2], nodes.CONSTRAINED_COLOR), colours
-    assert close_color(colours[3], nodes.CONSTRUCTION_COLOR), colours
+    assert close_color(colours[3], nodes.CONSTRAINED_COLOR), colours
+    assert close_color(colours[4], nodes.CONSTRUCTION_COLOR), colours
+    assert collect_patterns(builder.geometry_root) == [0x3333], collect_patterns(
+        builder.geometry_root
+    )
+    sizes = collect_point_sizes(builder.geometry_root)
+    assert nodes.DEFAULT_POINT_PIXELS in sizes, sizes
+    assert nodes.DEFAULT_POINT_PIXELS + nodes.FIXED_MARK_POINTS in sizes, sizes
+
+    # One free end leaves the construction edge plain blue and dashed, and its
+    # fixed end point still gets the green ring behind the blue dot.
+    builder.update(
+        points=[(0, 0, 0), (10, 0, 0), (0, 10, 0)],
+        segments=[(0, 1), (0, 2)],
+        construction_points=[1],
+        construction_segments=[1],
+        fixed_points=[1],
+        editing=True,
+    )
+    colours = collect_colors(builder.geometry_root)
+    assert len(colours) == 5, colours
+    assert close_color(colours[0], nodes.COLORS["line"]), colours
+    assert close_color(colours[1], nodes.CONSTRUCTION_COLOR), colours
+    assert close_color(colours[2], nodes.COLORS["point"]), colours
+    assert close_color(colours[3], nodes.CONSTRAINED_COLOR), colours
+    assert close_color(colours[4], nodes.CONSTRUCTION_COLOR), colours
 
     # Outside the task panel the sketch is its shape, and its shape has no
     # scaffolding: the ordinary geometry and points are all that is drawn.
@@ -1725,6 +2032,8 @@ def test_construction_geometry_is_drawn_blue_and_dashed():
 
 
 def test_scene_graph():
+    import pivy.coin as coin
+
     builder = nodes.SketchNodes()
     builder.update(
         points=[(0, 0, 0), (10, 0, 0), (10, 0, 5)],
@@ -1734,8 +2043,23 @@ def test_scene_graph():
         plane_origin=(0, 0, 7),
         editing=True,
     )
-    # The light and the seven scene layers, the axis and snap ones among them.
-    assert builder.root.getNumChildren() == 8, builder.root.getNumChildren()
+    # The light, the two depth states and the seven scene layers, the axis and
+    # snap ones among them.
+    assert builder.root.getNumChildren() == 10, builder.root.getNumChildren()
+    # Planes and axes draw without writing depth, then normal depth returns for
+    # the geometry: that order is what keeps their lines from fighting.
+    guide = builder.root.getChild(1)
+    assert guide.getTypeId() == coin.SoDepthBuffer.getClassTypeId()
+    assert bool(guide.getField("test").getValue()) is True
+    assert bool(guide.getField("write").getValue()) is False
+    assert builder.root.getChild(2).getNumChildren() == 6  # global planes
+    assert builder.root.getChild(3).getNumChildren() == 2  # working plane
+    assert builder.root.getChild(4).getNumChildren() == 1  # origin axes
+    solid = builder.root.getChild(5)
+    assert solid.getTypeId() == coin.SoDepthBuffer.getClassTypeId()
+    assert bool(solid.getField("test").getValue()) is True
+    assert bool(solid.getField("write").getValue()) is True
+    assert builder.root.getChild(6).getNumChildren() == 2  # geometry
     assert builder.plane_root.getNumChildren() >= 2, builder.plane_root.getNumChildren()
     assert builder.geometry_root.getNumChildren() == 2, builder.geometry_root.getNumChildren()
     assert builder.highlight_root.getNumChildren() == 0
@@ -2036,7 +2360,9 @@ def test_a_symmetric_line_constraint_follows_a_fillet():
 
     # The mirror line is one of the arms: the fillet shortens it but does not
     # remove it, so the row stays and follows the corner's removal.
-    ok, message = core.fillet_corner(sketch, first_line, second_line, 2.0)
+    ok, message = core.fillet_corner(
+        sketch, first_line, second_line, 2.0, keep_corner=False
+    )
     assert ok, message
     constraint = core.constraints_of(sketch)[0]
     assert constraint["type"] == "SymmetricLine", constraint
@@ -2063,7 +2389,7 @@ def test_a_symmetric_line_constraint_follows_a_fillet():
         sketch2,
         {"type": "SymmetricLine", "refs": [corner2, below], "line": mirror},
     )
-    ok, message = core.fillet_corner(sketch2, 0, 1, 2.0)
+    ok, message = core.fillet_corner(sketch2, 0, 1, 2.0, keep_corner=False)
     assert ok, message
     assert [
         row for row in core.constraints_of(sketch2) if row["type"] == "SymmetricLine"
@@ -2101,6 +2427,141 @@ def test_a_symmetric_line_constraint_tracks_deleted_segments():
     # Deleting the mirror segment itself takes the row.
     assert core.delete_segment(sketch, constraint["line"])
     assert core.constraints_of(sketch) == [], core.constraints_of(sketch)
+    App.closeDocument(doc.Name)
+
+
+def test_a_symmetric_axis_constraint_mirrors_two_points():
+    """The pair is the mirror image across the selected global axis."""
+    doc = App.newDocument("sketch3d_symmetric_axis")
+    sketch = core.create(doc)
+    first = core.add_point(sketch, (-2, 3, 4))
+    second = core.add_point(sketch, (5, 6, 7))
+    index = core.add_constraint(
+        sketch,
+        {"type": "SymmetricAxis", "refs": [first, second], "axis": 1},
+    )
+    assert index == 0, index
+    constraint = core.constraints_of(sketch)[0]
+    assert core.constraint_axis(constraint) == "Y"
+    assert core.constraint_text(constraint, sketch) == (
+        "Symmetric P1, P2 about the Y axis"
+    ), core.constraint_text(constraint, sketch)
+    assert core.symmetric_axis_exists(sketch, [second, first], 1)
+    assert core.symmetric_axis_exists(sketch, [second, first], "Y")
+    assert not core.symmetric_axis_exists(sketch, [second, first], 0)
+
+    # Held at one point, the other lands on its mirror image across the Y axis.
+    core.add_constraint(
+        sketch,
+        {
+            "type": "Lock",
+            "refs": [first],
+            "value": list(map(float, sketch.Points[first])),
+        },
+    )
+    report = core.solve(sketch)
+    assert report["ok"], report
+    points = [tuple(point) for point in sketch.Points]
+    for axis, expected in enumerate((2.0, 3.0, -4.0)):
+        assert abs(points[second][axis] - expected) < 1e-6, (points, axis)
+    assert int(sketch.DoF) == 0, sketch.DoF
+    assert sketch.FullyConstrained, sketch.SolverMessage
+
+    # Deleting one mirrored point takes the constraint with it, and the other
+    # point is left where it was.
+    core.delete_point(sketch, first)
+    kinds = [constraint.get("type") for constraint in core.constraints_of(sketch)]
+    assert "SymmetricAxis" not in kinds, kinds
+    assert len(sketch.Points) == 1, sketch.Points
+    App.closeDocument(doc.Name)
+
+
+def test_a_symmetric_axis_constraint_survives_a_save_and_reload():
+    doc = App.newDocument("sketch3d_symmetric_axis_save")
+    sketch = core.create(doc)
+    first = core.add_point(sketch, (-3, 4, 1))
+    second = core.add_point(sketch, (6, 2, 5))
+    core.add_constraint(
+        sketch,
+        {"type": "SymmetricAxis", "refs": [second, first], "axis": 2},
+    )
+    core.solve(sketch)
+
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_symmetric_axis.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    doc.saveAs(path)
+    App.closeDocument(doc.Name)
+
+    reopened = App.openDocument(path)
+    restored = reopened.getObject("Sketch3D")
+    assert restored is not None
+    constraints = core.constraints_of(restored)
+    assert len(constraints) == 1, constraints
+    assert constraints[0]["type"] == "SymmetricAxis", constraints[0]
+    assert constraints[0]["refs"] == [second, first], constraints[0]
+    assert core.constraint_axis(constraints[0]) == "Z"
+    assert core.constraint_text(constraints[0], restored) == (
+        "Symmetric P2, P1 about the Z axis"
+    ), core.constraint_text(constraints[0], restored)
+    assert core.solve(restored)["ok"]
+
+    App.closeDocument(reopened.Name)
+    os.remove(path)
+
+
+def test_a_symmetric_axis_constraint_follows_point_changes():
+    doc = App.newDocument("sketch3d_symmetric_axis_points")
+    sketch = core.create(doc)
+    spare = core.add_point(sketch, (0, 5, 0))
+    first = core.add_point(sketch, (-2, 3, 4))
+    second = core.add_point(sketch, (2, 3, -4))
+    core.add_constraint(
+        sketch,
+        {"type": "SymmetricAxis", "refs": [first, second], "axis": 1},
+    )
+
+    # A point that comes before the pair moves both refs down a place, while
+    # the axis stays the same.
+    assert core.delete_point(sketch, spare)
+    constraint = core.constraints_of(sketch)[0]
+    assert constraint["type"] == "SymmetricAxis", constraint
+    assert core.constraint_axis(constraint) == "Y"
+    assert constraint["refs"] == [first - 1, second - 1], constraint
+    assert core.constraint_text(constraint, sketch) == (
+        "Symmetric P1, P2 about the Y axis"
+    ), core.constraint_text(constraint, sketch)
+
+    # A fillet that drops the corner point moves both refs down too; a row
+    # naming the corner goes with it.
+    doc2 = App.newDocument("sketch3d_symmetric_axis_fillet")
+    sketch2 = core.create(doc2)
+    corner = core.add_point(sketch2, (0, 0, 0))
+    right = core.add_point(sketch2, (10, 0, 0))
+    up = core.add_point(sketch2, (0, 10, 0))
+    first_line = core.add_segment(sketch2, corner, right)
+    second_line = core.add_segment(sketch2, corner, up)
+    pair_first = core.add_point(sketch2, (-2, 3, 4))
+    pair_second = core.add_point(sketch2, (2, 3, -4))
+    core.add_constraint(
+        sketch2,
+        {"type": "SymmetricAxis", "refs": [pair_first, pair_second], "axis": 1},
+    )
+    ok, message = core.fillet_corner(
+        sketch2, first_line, second_line, 2.0, keep_corner=False
+    )
+    assert ok, message
+    axis_rows = [
+        row
+        for row in core.constraints_of(sketch2)
+        if row["type"] == "SymmetricAxis"
+    ]
+    assert len(axis_rows) == 1, core.constraints_of(sketch2)
+    assert axis_rows[0]["refs"] == [pair_first - 1, pair_second - 1], axis_rows[0]
+    assert core.constraint_text(axis_rows[0], sketch2) == (
+        "Symmetric P3, P4 about the Y axis"
+    ), core.constraint_text(axis_rows[0], sketch2)
+    App.closeDocument(doc2.Name)
     App.closeDocument(doc.Name)
 
 
@@ -2143,6 +2604,7 @@ def test_an_arc_needs_three_different_points_of_the_sketch():
 def test_axis_constraints_read_and_follow_the_geometry():
     document = App.newDocument("axis_text")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     first = core.add_point(sketch, (2.0, 3.0, 4.0))
     second = core.add_point(sketch, (10.0, 0.0, 0.0))
     third = core.add_point(sketch, (20.0, 0.0, 0.0))
@@ -2198,20 +2660,1396 @@ def test_axis_constraints_read_and_follow_the_geometry():
 
 
 def test_a_selected_axis_is_drawn_in_the_highlight_colour():
+    """A selected axis draws in the top selection layer and follows the camera."""
     builder = nodes.SketchNodes()
     builder.update(
         points=[], segments=[], editing=True, axis_reach=100.0, selected_axis=0
     )
-    colours = collect_colors(builder.axis_root)
+    colours = collect_colors(builder.axis_highlight_root)
     assert any(close_color(colour, nodes.COLORS["highlight"]) for colour in colours), (
         colours
     )
-
-    builder.update(points=[], segments=[], editing=True, axis_reach=100.0)
+    # The unselected axes stay in the axis layer, out of the selection colour.
     colours = collect_colors(builder.axis_root)
     assert not any(
         close_color(colour, nodes.COLORS["highlight"]) for colour in colours
     ), colours
+
+    # The highlight follows a camera zoom with the axis it marks.
+    builder.set_axis_reach(200.0)
+    coordinates = collect_coordinates(builder.axis_highlight_root)
+    assert any(close_point(point, (200.0, 0.0, 0.0)) for point in coordinates), (
+        coordinates
+    )
+
+    builder.update(points=[], segments=[], editing=True, axis_reach=100.0)
+    assert builder.axis_highlight_root.getNumChildren() == 0
+    colours = collect_colors(builder.axis_root)
+    assert not any(
+        close_color(colour, nodes.COLORS["highlight"]) for colour in colours
+    ), colours
+
+
+def test_the_rubber_band_preview_has_its_own_colour():
+    """The drawing preview is not a selection and does not use its colour."""
+    builder = nodes.SketchNodes()
+    builder.update(
+        points=[(0, 0, 0), (10, 0, 0)], segments=[], trailing=(0, 1), editing=True
+    )
+    colours = collect_colors(builder.geometry_root)
+    assert close_color(colours[0], nodes.COLORS["preview"]), colours
+    assert not close_color(nodes.COLORS["preview"], nodes.COLORS["highlight"])
+    builder.update(points=[(0, 0, 0), (10, 0, 0)], segments=[], trailing=None)
+    assert not close_color(
+        collect_colors(builder.geometry_root)[0], nodes.COLORS["preview"]
+    )
+
+
+def _point_close(actual, expected, tolerance=1e-7):
+    return all(abs(float(a) - float(b)) <= tolerance for a, b in zip(actual, expected))
+
+
+def test_group_scale_uses_anchor_modes_and_stays_one_rigid_body():
+    """Scale a group about an anchor, uniformly and not, while it stays rigid."""
+    document = App.newDocument("group_scale_core")
+    try:
+        sketch = core.create(document)
+        for x, y in ((0, 0), (10, 0), (10, 5), (0, 5)):
+            core.add_point(sketch, (x, y, 0))
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, start, end)
+        group_id = core.group_elements(sketch, segments=[0, 1, 2, 3])
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+
+        info = core.group_scale_info(sketch, group_id)
+        assert info["ok"] is True, info
+        assert _point_close(info["anchor"], (5.0, 2.5, 0.0)), info["anchor"]
+        axes = core.group_scale_axes(sketch, group_id, "group")
+        for actual, wanted in zip(
+            axes, ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        ):
+            assert _point_close(actual, wanted), axes
+
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        preview = core.scale_group_preview(sketch, group_id, factors=2.0)
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+        assert _point_close(preview[0][0], (-5.0, -2.5, 0.0)), preview[0]
+        assert any(len(entry) == 2 for entry in preview), preview
+
+        summary = core.scale_group(
+            sketch, group_id, anchor=(0, 0, 0), factors=2.0, axes="world"
+        )
+        assert summary["group"] == group_id and summary["ellipses"] == 0
+        coords = [tuple(float(c) for c in point) for point in sketch.Points]
+        for actual, wanted in zip(
+            coords, ((0, 0, 0), (20, 0, 0), (20, 10, 0), (0, 10, 0))
+        ):
+            assert _point_close(actual, wanted), (actual, wanted)
+        assert core.constraints_of(sketch) == []
+        assert core.group_members(sketch, group_id)["segments"] == [0, 1, 2, 3]
+
+        # The scaled group is still one rigid body: moving one point moves all.
+        core.set_point(sketch, 0, (1, 2, 0))
+        moved = [tuple(float(c) for c in point) for point in sketch.Points]
+        for actual, wanted in zip(
+            moved, ((1, 2, 0), (21, 2, 0), (21, 12, 0), (1, 12, 0))
+        ):
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        assert core.solve(sketch, recompute=False)["ok"]
+
+        summary = core.scale_group(
+            sketch,
+            group_id,
+            anchor=(1, 2, 0),
+            factors=(1.5, 0.5, 1.0),
+            axes="group",
+        )
+        assert summary["ellipses"] == 0
+        coords = [tuple(float(c) for c in point) for point in sketch.Points]
+        for actual, wanted in zip(
+            coords, ((1, 2, 0), (31, 2, 0), (31, 7, 0), (1, 7, 0))
+        ):
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+
+        saved = [tuple(float(c) for c in point) for point in sketch.Points]
+        for bad_factors in (
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, 1.0),
+            (float("nan"), 1.0, 1.0),
+            (1.0, 2.0),
+        ):
+            try:
+                core.scale_group(sketch, group_id, factors=bad_factors)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("bad factors accepted: {!r}".format(bad_factors))
+        for bad_axes in (
+            "sideways",
+            ((1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        ):
+            try:
+                core.scale_group(sketch, group_id, axes=bad_axes)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("bad axes accepted: {!r}".format(bad_axes))
+        try:
+            core.scale_group(sketch, group_id, anchor=(1.0, 2.0), factors=1.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("bad anchor accepted")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == saved
+        assert core.group_scale_info(sketch, 99)["ok"] is False
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_uniform_group_scale_keeps_circles_and_arcs_as_curves():
+    """A uniform scale keeps circle and arc elements and their radii."""
+    document = App.newDocument("group_scale_uniform_curves")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (4, 0, 0))
+        circle = core.add_circle(sketch, centre, rim, (0, 0, 1))
+        start = core.add_point(sketch, (-3, 0, 0))
+        middle = core.add_point(sketch, (0, 3, 0))
+        end = core.add_point(sketch, (3, 0, 0))
+        arc = core.add_arc(sketch, start, middle, end)
+        core.solve(sketch, recompute=True)
+        group_id = core.group_elements(sketch, arcs=[arc], circles=[circle])
+
+        summary = core.scale_group(
+            sketch, group_id, anchor=(0, 0, 0), factors=2.0, axes="world"
+        )
+        assert summary["ellipses"] == 0
+        assert len(core.circles(sketch)) == 1, core.circles(sketch)
+        assert core.arcs(sketch) == [(start, middle, end)], core.arcs(sketch)
+        assert core.ellipses(sketch) == []
+        assert _point_close(sketch.Points[rim], (8, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[start], (-6, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[middle], (0, 6, 0), 1e-6)
+        assert _point_close(sketch.Points[end], (6, 0, 0), 1e-6)
+        document.recompute()
+        assert sketch.Shape.isValid()
+        for edge in sketch.Shape.Edges:
+            assert edge.Curve.TypeId == "Part::GeomCircle", edge.Curve.TypeId
+
+        # A uniform scale along axes turned away from the world axes also
+        # keeps the circle and arc round.
+        turned = (
+            (math.cos(0.4), math.sin(0.4), 0.0),
+            (-math.sin(0.4), math.cos(0.4), 0.0),
+            (0.0, 0.0, 1.0),
+        )
+        summary = core.scale_group(
+            sketch, group_id, anchor=(0, 0, 0), factors=0.5, axes=turned
+        )
+        assert summary["ellipses"] == 0
+        assert len(core.circles(sketch)) == 1 and len(core.arcs(sketch)) == 1
+        assert _point_close(sketch.Points[rim], (4, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[start], (-3, 0, 0), 1e-6)
+        assert core.ellipses(sketch) == []
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_nonuniform_scale_turns_circle_and_arc_into_real_ellipses():
+    """Stretching a group unevenly rebuilds circles and arcs as ellipses."""
+    document = App.newDocument("group_scale_ellipses")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (4, 0, 0))
+        circle = core.add_circle(sketch, centre, rim, (0, 0, 1))
+        start = core.add_point(sketch, (-6, 0, 0))
+        middle = core.add_point(sketch, (0, 6, 0))
+        end = core.add_point(sketch, (6, 0, 0))
+        arc = core.add_arc(sketch, start, middle, end)
+        core.solve(sketch, recompute=True)
+        group_id = core.group_elements(sketch, arcs=[arc], circles=[circle])
+
+        summary = core.scale_group(
+            sketch,
+            group_id,
+            anchor=(0, 0, 0),
+            factors=(2.0, 1.0, 1.0),
+            axes="world",
+        )
+        assert summary["ellipses"] == 2, summary
+        assert core.circles(sketch) == []
+        assert core.arcs(sketch) == []
+        entries = core.ellipses(sketch)
+        assert len(entries) == 2, entries
+        assert entries[0]["closed"] is True
+        assert entries[1]["closed"] is False
+        assert abs(abs(entries[1]["end"]) - math.pi) < 1e-6, entries[1]
+
+        centre_1, major_1, minor_1 = core.ellipse_points(sketch, 0)
+        assert _point_close(sketch.Points[centre_1], (0, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[major_1], (8, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[minor_1], (0, 4, 0), 1e-6)
+        centre_2, major_2, minor_2 = core.ellipse_points(sketch, 1)
+        assert _point_close(sketch.Points[centre_2], (0, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[major_2], (-12, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[minor_2], (0, 6, 0), 1e-6)
+        # The two old arc points that no ellipse uses are gone, not leftovers.
+        # The group's construction centre point stays and scales with it.
+        assert len(sketch.Points) == 7, [tuple(p) for p in sketch.Points]
+        assert len(core.group_members(sketch, group_id)["points"]) == 7
+        centre_points = [
+            index
+            for index, flag in enumerate(core.construction(sketch, "Point"))
+            if flag and core.point_group(sketch, index) == group_id
+        ]
+        assert len(centre_points) == 1, centre_points
+        assert _point_close(sketch.Points[centre_points[0]], (0, 1, 0), 1e-6)
+        for index in range(2):
+            assert core.group_of_element(sketch, "Ellipse", index) == group_id
+        for point_index in (minor_1, centre_2, minor_2):
+            assert core.point_group(sketch, point_index) == group_id
+
+        document.recompute()
+        assert sketch.Shape.isValid()
+        edge_types = [edge.Curve.TypeId for edge in sketch.Shape.Edges]
+        assert edge_types.count("Part::GeomEllipse") == 2, edge_types
+        assert "Part::GeomCircle" not in edge_types, edge_types
+        for index in (0, 1):
+            edge = core.ellipse_shape(sketch, index)
+            assert edge is not None, index
+            assert edge.Curve.TypeId == "Part::GeomEllipse", edge.Curve.TypeId
+            assert edge.Length > 1.0, edge.Length
+        arc_edge = core.ellipse_shape(sketch, 1)
+        ends = sorted(
+            (
+                (round(arc_edge.valueAt(arc_edge.FirstParameter).x, 6),
+                 round(arc_edge.valueAt(arc_edge.FirstParameter).y, 6)),
+                (round(arc_edge.valueAt(arc_edge.LastParameter).x, 6),
+                 round(arc_edge.valueAt(arc_edge.LastParameter).y, 6)),
+            )
+        )
+        assert ends == [(-12.0, 0.0), (12.0, 0.0)], ends
+
+        # Moving the converted group moves the ellipse points as one body.
+        core.set_point(sketch, centre, (10, 0, 0))
+        core.solve(sketch, recompute=False)
+        assert _point_close(sketch.Points[centre], (10, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[major_1], (18, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[minor_1], (10, 4, 0), 1e-6)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_fixed_ellipse_is_detected_from_its_three_points():
+    """An ellipse counts as fixed only when both radius points and centre are."""
+    document = App.newDocument("fixed_ellipse")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        major = core.add_point(sketch, (5, 0, 0))
+        minor = core.add_point(sketch, (0, 2, 0))
+        core.add_ellipse(
+            sketch,
+            {
+                "center": centre,
+                "major": major,
+                "minor": minor,
+                "start": 0.0,
+                "end": 2.0 * math.pi,
+                "closed": True,
+            },
+        )
+        for index in (centre, major, minor):
+            core.add_constraint(
+                sketch,
+                {
+                    "type": "Lock",
+                    "refs": [index],
+                    "value": [float(c) for c in sketch.Points[index]],
+                },
+            )
+        core.solve(sketch, recompute=True)
+        fixed = core.fixed_elements(sketch)
+        assert len(fixed) == 6 and fixed[5] == {0}, fixed
+        assert len(fixed[0]) == 3
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_preview_entries_reach_the_view_provider_and_nodes():
+    """The scale preview channel takes point markers and open polylines."""
+    from freecad.Sketch3D import viewprovider
+
+    provider = SimpleNamespace(preview_silhouette=None)
+    refreshes = []
+    provider.refresh = lambda: refreshes.append(provider.preview_silhouette)
+    loops = [
+        ([(0, 0, 0)], True, "scale"),
+        ([(0, 0, 0), (10, 0, 0), (5, 5, 0)], True, "scale"),
+    ]
+    viewprovider.ViewProviderSketch.set_preview_silhouette(provider, loops)
+    wanted = (
+        (((0.0, 0.0, 0.0),), True, "scale"),
+        (((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (5.0, 5.0, 0.0)), True, "scale"),
+    )
+    assert provider.preview_silhouette == wanted, provider.preview_silhouette
+    assert len(refreshes) == 1
+
+    builder = nodes.SketchNodes()
+    builder.update(
+        points=[],
+        segments=[],
+        preview_silhouette=provider.preview_silhouette,
+        editing=True,
+    )
+    assert builder.geometry_root.getNumChildren() >= 2
+    viewprovider.ViewProviderSketch.set_preview_silhouette(provider, None)
+    assert provider.preview_silhouette is None and len(refreshes) == 2
+
+
+def test_group_scale_refuses_member_constraints_and_imported_locks():
+    """Constraints on a group or locked imported geometry stop the scale."""
+    document = App.newDocument("group_scale_refused")
+    try:
+        sketch = core.create(document)
+        for x, y in ((0, 0), (10, 0), (10, 5), (0, 5)):
+            core.add_point(sketch, (x, y, 0))
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, start, end)
+        group_id = core.group_elements(sketch, segments=[0, 1, 2, 3])
+        constraint = core.add_constraint(
+            sketch, {"type": "Lock", "refs": [0], "value": [0.0, 0.0, 0.0]}
+        )
+        assert constraint is not None
+        core.solve(sketch, recompute=True)
+        info = core.group_scale_info(sketch, group_id)
+        assert info["ok"] is False and "constraints" in info["reason"].lower(), info
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        try:
+            core.scale_group(sketch, group_id, factors=2.0)
+        except ValueError as error:
+            assert "constraints" in str(error).lower(), error
+        else:
+            raise AssertionError("a constrained group was scaled")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+
+        # A constraint on geometry outside the group does not block it, even
+        # when its element index or axis number matches a group member index.
+        assert core.remove_constraint(sketch, constraint) is True
+        outside_centre = core.add_point(sketch, (30, 30, 0))
+        outside_rim = core.add_point(sketch, (34, 30, 0))
+        outside_circle = core.add_circle(
+            sketch, outside_centre, outside_rim, (0, 0, 1)
+        )
+        core.add_constraint(
+            sketch,
+            {
+                "type": "NormalAngleAxis",
+                "refs": [outside_circle],
+                "kinds": ["Circle"],
+                "axis": 2,
+                "value": 90.0,
+            },
+        )
+        core.add_constraint(
+            sketch,
+            {
+                "type": "Lock",
+                "refs": [outside_centre],
+                "value": [30.0, 30.0, 0.0],
+            },
+        )
+        core.solve(sketch, recompute=True)
+        assert core.group_scale_info(sketch, group_id)["ok"] is True
+        summary = core.scale_group(
+            sketch,
+            group_id,
+            anchor=(0, 0, 0),
+            factors=1.5,
+            axes="world",
+        )
+        assert summary["ellipses"] == 0
+        assert _point_close(sketch.Points[1], (15, 0, 0), 1e-5)
+    finally:
+        App.closeDocument(document.Name)
+
+    document = App.newDocument("group_scale_locked")
+    try:
+        sketch = core.create(document)
+        line = Part.makeLine(App.Vector(0, 0, 0), App.Vector(10, 0, 0))
+        core.import_external_geometry(sketch, [line])
+        core.solve(sketch, recompute=True)
+        group_id = core.group_elements(sketch, segments=[0])
+        info = core.group_scale_info(sketch, group_id)
+        assert info["ok"] is False and "locked" in info["reason"].lower(), info
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        try:
+            core.scale_group(sketch, group_id, factors=2.0)
+        except ValueError as error:
+            assert "locked" in str(error).lower(), error
+        else:
+            raise AssertionError("an imported locked group was scaled")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_scales_ungrouped_and_mixed_geometry():
+    """Any selection scales; a touched rigid group still scales whole."""
+    document = App.newDocument("selection_scale_mixed")
+    try:
+        sketch = core.create(document)
+        for x, y in ((0, 0), (10, 0), (10, 5), (0, 5)):
+            core.add_point(sketch, (x, y, 0))
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, start, end)
+        group_id = core.group_elements(sketch, segments=[0, 1, 2, 3])
+        ungrouped_a = core.add_point(sketch, (20, 0, 0))
+        ungrouped_b = core.add_point(sketch, (30, 0, 0))
+        core.add_segment(sketch, ungrouped_a, ungrouped_b)
+        other_a = core.add_point(sketch, (50, 0, 0))
+        other_b = core.add_point(sketch, (60, 0, 0))
+        core.add_segment(sketch, other_a, other_b)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+
+        # One ungrouped segment scales by itself, and the preview moves nothing.
+        info = core.selection_scale_info(sketch, segments=[4])
+        assert info["ok"] is True and info["group"] == 0, info
+        assert info["groups"] == [] and info["members"]["segments"] == [4], info
+        assert _point_close(info["anchor"], (25.0, 0.0, 0.0)), info["anchor"]
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        preview = core.selection_scale_preview(
+            sketch,
+            segments=[4],
+            anchor=(20, 0, 0),
+            factors=2.0,
+            axes="world",
+        )
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+        assert any(
+            len(entry) == 1 and _point_close(entry[0], (20.0, 0.0, 0.0))
+            for entry in preview
+        ), preview
+        assert any(
+            len(entry) == 1 and _point_close(entry[0], (40.0, 0.0, 0.0))
+            for entry in preview
+        ), preview
+
+        summary = core.scale_selection(
+            sketch,
+            segments=[4],
+            anchor=(20, 0, 0),
+            factors=2.0,
+            axes="world",
+        )
+        assert summary["group"] == 0 and summary["groups"] == [], summary
+        assert summary["ellipses"] == 0
+        assert _point_close(sketch.Points[ungrouped_a], (20, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[ungrouped_b], (40, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[other_a], (50, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[other_b], (60, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[1], (10, 0, 0), 1e-6)
+
+        # A mixed pick pulls in the whole touched group and keeps it rigid.
+        info = core.selection_scale_info(sketch, segments=[0, 4])
+        assert info["ok"] is True, info
+        assert info["group"] == 0 and info["groups"] == [group_id], info
+        assert info["members"]["segments"] == [0, 1, 2, 3, 4], info["members"]
+        summary = core.scale_selection(
+            sketch,
+            segments=[0, 4],
+            anchor=(0, 0, 0),
+            factors=2.0,
+            axes="world",
+        )
+        assert summary["group"] == 0 and summary["groups"] == [group_id], summary
+        for actual, wanted in zip(
+            [sketch.Points[index] for index in range(4)],
+            ((0, 0, 0), (20, 0, 0), (20, 10, 0), (0, 10, 0)),
+        ):
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        assert _point_close(sketch.Points[4], (10, 5, 0), 1e-6)
+        assert _point_close(sketch.Points[ungrouped_a], (40, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[ungrouped_b], (80, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[other_a], (50, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[other_b], (60, 0, 0), 1e-6)
+        assert core.group_members(sketch, group_id)["segments"] == [0, 1, 2, 3]
+
+        # The scaled group is still one rigid body.
+        core.set_point(sketch, 0, (2, 3, 0))
+        core.solve(sketch, recompute=False)
+        for index, wanted in enumerate(
+            ((2, 3, 0), (22, 3, 0), (22, 13, 0), (2, 13, 0), (12, 8, 0))
+        ):
+            assert _point_close(sketch.Points[index], wanted, 1e-5), (
+                index,
+                tuple(sketch.Points[index]),
+            )
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_pulls_in_a_group_through_a_shared_control_point():
+    """An ungrouped element sharing a grouped point scales the group whole."""
+    document = App.newDocument("selection_scale_shared_point")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (10, 0, 0))
+        core.add_segment(sketch, first, second)
+        group_id = core.group_elements(sketch, segments=[0])
+        loose = core.add_point(sketch, (10, 10, 0))
+        core.add_segment(sketch, second, loose)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+
+        info = core.selection_scale_info(sketch, segments=[1])
+        assert info["ok"] is True, info
+        assert info["groups"] == [group_id], info
+        assert info["members"]["segments"] == [0, 1], info["members"]
+        assert core.group_members(sketch, group_id)["points"] == [0, 1, 2]
+
+        summary = core.scale_selection(
+            sketch,
+            segments=[1],
+            anchor=(10, 0, 0),
+            factors=2.0,
+            axes="world",
+        )
+        assert summary["groups"] == [group_id], summary
+        assert _point_close(sketch.Points[first], (-10, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[second], (10, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[2], (0, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[loose], (10, 20, 0), 1e-6)
+        assert core.group_members(sketch, group_id)["segments"] == [0]
+        assert core.group_members(sketch, group_id)["points"] == [0, 1, 2]
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_scales_two_groups_together():
+    """One selection can scale every touched group and keep each rigid."""
+    document = App.newDocument("selection_scale_two_groups")
+    try:
+        sketch = core.create(document)
+        first_a = core.add_point(sketch, (0, 0, 0))
+        first_b = core.add_point(sketch, (10, 0, 0))
+        core.add_segment(sketch, first_a, first_b)
+        group_a = core.group_elements(sketch, segments=[0])
+        second_a = core.add_point(sketch, (0, 10, 0))
+        second_b = core.add_point(sketch, (4, 10, 0))
+        core.add_segment(sketch, second_a, second_b)
+        group_b = core.group_elements(sketch, segments=[1])
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+
+        info = core.selection_scale_info(sketch, segments=[0, 1])
+        assert info["ok"] is True, info
+        assert info["group"] == 0 and info["groups"] == [group_a, group_b], info
+        assert info["members"]["segments"] == [0, 1], info["members"]
+        summary = core.scale_selection(
+            sketch,
+            segments=[0, 1],
+            anchor=(0, 0, 0),
+            factors=2.0,
+            axes="world",
+        )
+        assert summary["groups"] == [group_a, group_b], summary
+        for actual, wanted in (
+            (sketch.Points[first_a], (0, 0, 0)),
+            (sketch.Points[first_b], (20, 0, 0)),
+            (sketch.Points[2], (10, 0, 0)),
+            (sketch.Points[second_a], (0, 20, 0)),
+            (sketch.Points[second_b], (8, 20, 0)),
+            (sketch.Points[5], (4, 20, 0)),
+        ):
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        assert core.group_members(sketch, group_a)["segments"] == [0]
+        assert core.group_members(sketch, group_b)["segments"] == [1]
+        assert len(core.group_members(sketch, group_a)["points"]) == 3
+        assert len(core.group_members(sketch, group_b)["points"]) == 3
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_scales_a_path_helix_with_preview():
+    """A selected path helix scales its mother line and helpers, with preview."""
+    document = App.newDocument("selection_scale_helix")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (100, 0, 0))
+        segment = core.add_segment(sketch, first, second)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Segment", segment, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        entry = core.helices(sketch)[0]
+
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is True, info
+        assert info["group"] == 0 and info["groups"] == [], info
+        assert info["members"]["helices"] == [0], info["members"]
+        assert segment in info["members"]["segments"], info["members"]
+        assert entry["start_point"] in info["members"]["points"], info["members"]
+        assert _point_close(info["anchor"], (50.0, 0.0, 0.0), 1e-6), info["anchor"]
+
+        before_points = [tuple(float(c) for c in point) for point in sketch.Points]
+        before_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        anchor = (50.0, 0.0, 0.0)
+        preview = core.selection_scale_preview(
+            sketch,
+            helices=[0],
+            anchor=anchor,
+            factors=2.0,
+            axes="world",
+        )
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before_points
+        helix_preview = [row for row in preview if len(row) == len(before_curve)]
+        assert helix_preview, [len(row) for row in preview]
+        for actual, old in zip(helix_preview[0], before_curve):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+
+        summary = core.scale_selection(
+            sketch,
+            helices=[0],
+            anchor=anchor,
+            factors=2.0,
+            axes="world",
+        )
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        assert summary["helices"] == 1 and summary["ellipses"] == 0, summary
+        after_points = [tuple(float(c) for c in point) for point in sketch.Points]
+        for actual, old in zip(after_points, before_points):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        after_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        assert len(after_curve) == len(before_curve)
+        for actual, old in zip(after_curve, before_curve):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-5), (actual, wanted)
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_radius"] - 20.0) < 1e-5, params
+        assert abs(params["end_radius"] - 20.0) < 1e-5, params
+        assert abs(params["pitch"] - 40.0) < 1e-4, params
+        rows = core.constraints_of(sketch)
+        assert [row["type"] for row in rows] == ["ClockAngle", "ClockAngle"], rows
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_scales_a_flat_spiral_and_turns_its_plane():
+    """A selected spiral scales its centre, helpers, radii and plane normal."""
+    document = App.newDocument("selection_scale_spiral")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (10, 20, 30))
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "spiral",
+                "centre": centre,
+                "normal": [0.0, 0.0, 1.0],
+                "reference": [0.0, 1.0, 0.0],
+                "hand": "Right",
+                "pitch": 5.0,
+                "start_radius": 5.0,
+                "end_radius": 25.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        before_points = [tuple(float(c) for c in point) for point in sketch.Points]
+        before_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is True, info
+        assert info["members"]["helices"] == [0], info["members"]
+        assert centre in info["members"]["points"], info["members"]
+
+        anchor = (10.0, 20.0, 30.0)
+        preview = core.selection_scale_preview(
+            sketch, helices=[0], anchor=anchor, factors=2.0, axes="world"
+        )
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before_points
+        helix_preview = [row for row in preview if len(row) == len(before_curve)]
+        assert helix_preview, [len(row) for row in preview]
+        for actual, old in zip(helix_preview[0], before_curve):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        summary = core.scale_selection(
+            sketch, helices=[0], anchor=anchor, factors=2.0, axes="world"
+        )
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        assert summary["helices"] == 1, summary
+        after_points = [tuple(float(c) for c in point) for point in sketch.Points]
+        for actual, old in zip(after_points, before_points):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-6), (actual, wanted)
+        after_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        assert len(after_curve) == len(before_curve)
+        for actual, old in zip(after_curve, before_curve):
+            wanted = tuple(
+                anchor[axis] + 2.0 * (old[axis] - anchor[axis])
+                for axis in range(3)
+            )
+            assert _point_close(actual, wanted, 1e-5), (actual, wanted)
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_radius"] - 10.0) < 1e-5, params
+        assert abs(params["end_radius"] - 50.0) < 1e-5, params
+        assert abs(params["pitch"] - 10.0) < 1e-4, params
+
+        tilted = core.create(document, name="TiltedSpiral")
+        root = 2.0 ** -0.5
+        index, message = core.add_helix(
+            tilted,
+            {
+                "kind": "spiral",
+                "centre": None,
+                "normal": [root, root, 0.0],
+                "reference": [0.0, 0.0, 1.0],
+                "hand": "Right",
+                "pitch": 4.0,
+                "start_radius": 5.0,
+                "end_radius": 15.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(tilted, recompute=True)
+        before_tilted = [tuple(float(c) for c in point) for point in tilted.Points]
+        assert core.selection_scale_info(tilted, helices=[0])["ok"] is True
+        core.scale_selection(
+            tilted,
+            helices=[0],
+            anchor=(0.0, 0.0, 0.0),
+            factors=(2.0, 1.0, 1.0),
+            axes="world",
+        )
+        core.solve(tilted, recompute=True)
+        assert tilted.SolvedOK, tilted.SolverMessage
+        entry = core.helices(tilted)[0]
+        normal = entry["normal"]
+        wanted_normal = core.geometry.unit((0.5, 1.0, 0.0))
+        assert _point_close(normal, wanted_normal, 1e-5), (normal, wanted_normal)
+        for actual, old in zip(
+            [tuple(float(c) for c in point) for point in tilted.Points],
+            before_tilted,
+        ):
+            wanted = (old[0] * 2.0, old[1], old[2])
+            assert _point_close(actual, wanted, 1e-5), (actual, wanted)
+        assert core.helix_curve_points(tilted, 0)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_refuses_constrained_helices_and_spirals():
+    """Mother line, helper and spiral centre constraints refuse the scale."""
+    document = App.newDocument("selection_scale_helix_constraints")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (100, 0, 0))
+        segment = core.add_segment(sketch, first, second)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Segment", segment, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(sketch, recompute=True)
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+
+        # A length constraint on the mother line blocks the scale.
+        core.add_constraint(
+            sketch, {"type": "Distance", "refs": [segment], "value": 100.0}
+        )
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is False, info
+        assert "constraints" in info["reason"].lower(), info["reason"]
+        assert "mother" in info["reason"].lower(), info["reason"]
+        try:
+            core.scale_selection(sketch, helices=[0], factors=2.0)
+        except ValueError as error:
+            assert "constraint" in str(error).lower(), error
+        else:
+            raise AssertionError("a constrained mother line was scaled")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+        core.remove_constraint(sketch, len(core.constraints_of(sketch)) - 1)
+        core.solve(sketch, recompute=True)
+
+        # A lock on a mother line end blocks it too.
+        core.add_constraint(
+            sketch, {"type": "Lock", "refs": [first], "value": [0.0, 0.0, 0.0]}
+        )
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is False and "constraint" in info["reason"].lower(), info
+        core.remove_constraint(sketch, len(core.constraints_of(sketch)) - 1)
+        core.solve(sketch, recompute=True)
+
+        # A user constraint on a helper point blocks the scale.
+        entry = core.helices(sketch)[0]
+        helper = entry["start_point"]
+        core.add_constraint(
+            sketch, {"type": "Distance", "refs": [first, helper], "value": 10.0}
+        )
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is False and "constraint" in info["reason"].lower(), info
+        core.remove_constraint(sketch, len(core.constraints_of(sketch)) - 1)
+        core.solve(sketch, recompute=True)
+
+        # With only the automatic clock rows left, the helix scales.
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is True, info
+        summary = core.scale_selection(
+            sketch, helices=[0], anchor=(0, 0, 0), factors=2.0, axes="world"
+        )
+        assert summary["helices"] == 1, summary
+
+        spiral = core.create(document, name="ConstrainedSpiral")
+        centre = core.add_point(spiral, (10, 20, 30))
+        index, message = core.add_helix(
+            spiral,
+            {
+                "kind": "spiral",
+                "centre": centre,
+                "normal": [0.0, 0.0, 1.0],
+                "reference": [0.0, 1.0, 0.0],
+                "hand": "Right",
+                "pitch": 5.0,
+                "start_radius": 5.0,
+                "end_radius": 25.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.add_constraint(
+            spiral,
+            {"type": "Lock", "refs": [centre], "value": [10.0, 20.0, 30.0]},
+        )
+        core.solve(spiral, recompute=True)
+        info = core.selection_scale_info(spiral, helices=[0])
+        assert info["ok"] is False and "constraint" in info["reason"].lower(), info
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_refuses_constraints_and_locks_on_selected_geometry():
+    """Selected geometry obeys the same constraint and lock rules as groups."""
+    document = App.newDocument("selection_scale_refused")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (10, 0, 0))
+        core.add_segment(sketch, first, second)
+        other_a = core.add_point(sketch, (0, 10, 0))
+        other_b = core.add_point(sketch, (5, 10, 0))
+        core.add_segment(sketch, other_a, other_b)
+        lock = core.add_constraint(
+            sketch, {"type": "Lock", "refs": [first], "value": [0.0, 0.0, 0.0]}
+        )
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, segments=[0])
+        assert info["ok"] is False and "constraints" in info["reason"].lower(), info
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        try:
+            core.scale_selection(sketch, segments=[0], factors=2.0)
+        except ValueError as error:
+            assert "constraints" in str(error).lower(), error
+        else:
+            raise AssertionError("a constrained selection was scaled")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+
+        # A constraint on unselected geometry does not block the scale.
+        assert core.remove_constraint(sketch, lock) is True
+        core.add_constraint(
+            sketch,
+            {"type": "Lock", "refs": [other_a], "value": [0.0, 10.0, 0.0]},
+        )
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, segments=[0])
+        assert info["ok"] is True, info
+        summary = core.scale_selection(
+            sketch, segments=[0], anchor=(0, 0, 0), factors=1.5, axes="world"
+        )
+        assert summary["group"] == 0 and summary["ellipses"] == 0
+        assert _point_close(sketch.Points[second], (15, 0, 0), 1e-5)
+        assert _point_close(sketch.Points[other_b], (5, 10, 0), 1e-5)
+    finally:
+        App.closeDocument(document.Name)
+
+    document = App.newDocument("selection_scale_locked")
+    try:
+        sketch = core.create(document)
+        line = Part.makeLine(App.Vector(0, 0, 0), App.Vector(10, 0, 0))
+        core.import_external_geometry(sketch, [line])
+        core.solve(sketch, recompute=True)
+        info = core.selection_scale_info(sketch, segments=[0])
+        assert info["ok"] is False and "locked" in info["reason"].lower(), info
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        try:
+            core.scale_selection(sketch, segments=[0], factors=2.0)
+        except ValueError as error:
+            assert "locked" in str(error).lower(), error
+        else:
+            raise AssertionError("an imported locked selection was scaled")
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_scale_selection_nonuniform_turns_ungrouped_circle_into_ellipse():
+    """An ungrouped circle scales to an ungrouped ellipse with an ungrouped point."""
+    document = App.newDocument("selection_scale_ellipse")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (4, 0, 0))
+        core.add_circle(sketch, centre, rim, (0, 0, 1))
+        core.solve(sketch, recompute=True)
+        summary = core.scale_selection(
+            sketch,
+            circles=[0],
+            anchor=(0, 0, 0),
+            factors=(2.0, 1.0, 1.0),
+            axes="world",
+        )
+        assert summary["group"] == 0 and summary["ellipses"] == 1, summary
+        assert core.circles(sketch) == []
+        entries = core.ellipses(sketch)
+        assert len(entries) == 1 and entries[0]["closed"] is True, entries
+        ellipse_centre, major, minor = core.ellipse_points(sketch, 0)
+        assert _point_close(sketch.Points[ellipse_centre], (0, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[major], (8, 0, 0), 1e-6)
+        assert _point_close(sketch.Points[minor], (0, 4, 0), 1e-6)
+        assert core.group_of_element(sketch, "Ellipse", 0) == 0
+        assert core.group_membership(sketch, "Point") == [0, 0, 0]
+        document.recompute()
+        assert sketch.Shape.isValid()
+        assert [edge.Curve.TypeId for edge in sketch.Shape.Edges] == [
+            "Part::GeomEllipse"
+        ]
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_group_elements_adds_center_construction_point_that_moves_with_group():
+    """A new group gets a construction point at its bounding-box centre."""
+    document = App.newDocument("group_center_point")
+    try:
+        sketch = core.create(document)
+        for x, y in ((0, 0), (10, 0), (10, 5), (0, 5)):
+            core.add_point(sketch, (x, y, 0))
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, start, end)
+        group_id = core.group_elements(sketch, segments=[0, 1, 2, 3])
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        assert len(sketch.Points) == 5, [tuple(p) for p in sketch.Points]
+        centre = 4
+        assert _point_close(sketch.Points[centre], (5, 2.5, 0), 1e-9)
+        assert core.construction(sketch, "Point") == [
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        assert core.point_group(sketch, centre) == group_id
+        assert core.group_members(sketch, group_id)["points"] == [0, 1, 2, 3, 4]
+        assert sketch.DoF == 6, (sketch.DoF, sketch.SolverMessage)
+
+        # Moving the centre point moves the whole group by the same offset.
+        core.set_point(sketch, centre, (15, 20, 0))
+        core.solve(sketch, recompute=False)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        for index, wanted in enumerate(
+            ((10, 17.5, 0), (20, 17.5, 0), (20, 22.5, 0), (10, 22.5, 0), (15, 20, 0))
+        ):
+            assert _point_close(sketch.Points[index], wanted, 1e-6), (
+                index,
+                tuple(sketch.Points[index]),
+            )
+        assert sketch.DoF == 6
+
+        # Moving another member carries the centre point with the group.
+        core.set_point(sketch, 0, (0, 0, 0))
+        core.solve(sketch, recompute=False)
+        assert _point_close(sketch.Points[centre], (5, 2.5, 0), 1e-6)
+        assert _point_close(sketch.Points[2], (10, 5, 0), 1e-6)
+
+        # Scaling moves the centre point with the group too.
+        core.scale_group(sketch, group_id, anchor=(0, 0, 0), factors=2.0, axes="world")
+        assert _point_close(sketch.Points[centre], (10, 5, 0), 1e-6)
+        core.scale_group(
+            sketch,
+            group_id,
+            factors=(1.0, 2.0, 1.0),
+            axes="world",
+        )
+        assert _point_close(sketch.Points[centre], (10, 5, 0), 1e-6)
+        assert _point_close(sketch.Points[1], (20, -5, 0), 1e-6)
+        assert _point_close(sketch.Points[2], (20, 15, 0), 1e-6)
+        assert core.point_group(sketch, centre) == group_id
+        assert core.construction(sketch, "Point")[centre] is True
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_group_center_point_works_as_a_symmetry_center():
+    """The selectable group centre can serve as the centre of Symmetry."""
+    document = App.newDocument("group_center_symmetry")
+    try:
+        sketch = core.create(document)
+        for x, y in ((0, 0), (10, 0), (10, 5), (0, 5)):
+            core.add_point(sketch, (x, y, 0))
+        for start, end in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, start, end)
+        group_id = core.group_elements(sketch, segments=[0, 1, 2, 3])
+        centre = 4
+        left = core.add_point(sketch, (-5, 0, 0))
+        right = core.add_point(sketch, (15, 0, 0))
+        core.add_constraint(
+            sketch, {"type": "Lock", "refs": [left], "value": [-5.0, 0.0, 0.0]}
+        )
+        core.add_constraint(
+            sketch, {"type": "Lock", "refs": [right], "value": [15.0, 0.0, 0.0]}
+        )
+        assert core.add_constraint(
+            sketch, {"type": "Symmetric", "refs": [left, right, centre]}
+        ) is not None
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        # The centre lands on the midpoint of the two locked points; the
+        # group is still free to turn about its centre, so only check that it
+        # moved as one rigid body.
+        assert _point_close(sketch.Points[centre], (5, 0, 0), 1e-5)
+        assert _point_close(sketch.Points[left], (-5, 0, 0), 1e-5)
+        assert _point_close(sketch.Points[right], (15, 0, 0), 1e-5)
+        before_distances = []
+        original = ((0, 0, 0), (10, 0, 0), (10, 5, 0), (0, 5, 0))
+        for first in range(4):
+            for second in range(first + 1, 4):
+                before_distances.append(
+                    sum(
+                        (original[first][axis] - original[second][axis]) ** 2
+                        for axis in range(3)
+                    )
+                )
+        after_distances = []
+        for first in range(4):
+            for second in range(first + 1, 4):
+                after_distances.append(
+                    sum(
+                        (float(sketch.Points[first][axis]) - float(sketch.Points[second][axis])) ** 2
+                        for axis in range(3)
+                    )
+                )
+        assert all(
+            abs(one - two) < 1e-5 for one, two in zip(before_distances, after_distances)
+        ), (before_distances, after_distances)
+        assert core.point_group(sketch, centre) == group_id
+        assert sketch.DoF == 3, (sketch.DoF, sketch.SolverMessage)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_helix_and_spiral_groups_include_helpers_and_mother_geometry():
+    """A grouped helix or spiral holds its helpers and mother path or centre."""
+    document = App.newDocument("helix_spiral_group")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (60, 0, 0))
+        line = core.add_segment(sketch, first, second)
+        middle = core.add_point(sketch, (70, 10, 0))
+        last = core.add_point(sketch, (80, 0, 0))
+        arc = core.add_arc(sketch, second, middle, last)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Segment", line, False], ["Arc", arc, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 8.0,
+                "end_radius": 8.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        entry = core.helices(sketch)[0]
+        group_id = core.group_elements(sketch, helices=[0])
+        assert group_id == 1
+        members = core.group_members(sketch, group_id)
+        assert members["helices"] == [0], members
+        assert line in members["segments"] and arc in members["arcs"], members
+        assert entry["start_line"] in members["segments"], members
+        assert entry["end_line"] in members["segments"], members
+        for point in (
+            first,
+            second,
+            middle,
+            last,
+            entry["start_point"],
+            entry["end_point"],
+        ):
+            assert point in members["points"], (point, members)
+        assert len(members["points"]) == len(set(members["points"])), members
+        assert core.group_membership(sketch, "Helix") == [1]
+        assert sketch.SolvedOK and sketch.DoF == 6, (
+            sketch.DoF,
+            sketch.SolverMessage,
+        )
+
+        # Moving one member moves every point and the helix curve rigidly.
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        curve_before = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        core.set_point(sketch, first, (10, 20, 30))
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        after = [tuple(float(c) for c in point) for point in sketch.Points]
+        shift = tuple(after[first][axis] - before[first][axis] for axis in range(3))
+        for old, new in zip(before, after):
+            assert _point_close(new, tuple(old[axis] + shift[axis] for axis in range(3)), 1e-5), (old, new)
+        curve_after = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        for old, new in zip(curve_before, curve_after):
+            assert _point_close(new, tuple(old[axis] + shift[axis] for axis in range(3)), 1e-4), (old, new)
+
+        # The whole group also scales with its helix and helpers.
+        anchor = tuple(float(c) for c in sketch.Points[core.group_members(sketch, group_id)["points"][-1]])
+        core.scale_group(sketch, group_id, anchor=anchor, factors=2.0, axes="world")
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_radius"] - 16.0) < 1e-4, params
+        assert abs(params["pitch"] - 40.0) < 1e-3, params
+
+        # Grouping the same helix again, or a grouped mother line, is refused.
+        try:
+            core.group_elements(sketch, helices=[0])
+        except ValueError as error:
+            assert "already in Group 1" in str(error), error
+        else:
+            raise AssertionError("a grouped helix was grouped again")
+        assert core.ungroup_elements(sketch, helices=[0]) == 1
+        assert core.groups(sketch) == []
+        assert core.group_membership(sketch, "Helix") == [0]
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+
+        clash = core.create(document, name="GroupedMotherClash")
+        a = core.add_point(clash, (0, 0, 0))
+        b = core.add_point(clash, (100, 0, 0))
+        mother = core.add_segment(clash, a, b)
+        core.add_helix(
+            clash,
+            {
+                "kind": "path",
+                "path": [["Segment", mother, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+        core.solve(clash, recompute=True)
+        core.group_elements(clash, segments=[mother])
+        try:
+            core.group_elements(clash, helices=[0])
+        except ValueError as error:
+            assert "already in Group 1" in str(error), error
+        else:
+            raise AssertionError("a helix over a grouped mother line was grouped")
+        assert core.group_membership(clash, "Helix") == [0]
+
+        # A flat spiral brings its centre and radial lines, can tilt in 3D,
+        # and its clock frame follows the group turn.
+        spiral_sketch = core.create(document, name="SpiralGroup")
+        centre = core.add_point(spiral_sketch, (10, 20, 0))
+        index, message = core.add_helix(
+            spiral_sketch,
+            {
+                "kind": "spiral",
+                "centre": centre,
+                "normal": [0.0, 0.0, 1.0],
+                "reference": [0.0, 1.0, 0.0],
+                "hand": "Right",
+                "pitch": 5.0,
+                "start_radius": 5.0,
+                "end_radius": 25.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(spiral_sketch, recompute=True)
+        assert spiral_sketch.SolvedOK, spiral_sketch.SolverMessage
+        spiral = core.helices(spiral_sketch)[0]
+        spiral_group = core.group_elements(spiral_sketch, helices=[0])
+        spiral_members = core.group_members(spiral_sketch, spiral_group)
+        assert spiral_members["helices"] == [0], spiral_members
+        assert centre in spiral_members["points"], spiral_members
+        for key in ("start_point", "end_point"):
+            assert spiral[key] in spiral_members["points"], (key, spiral_members)
+        for key in ("start_line", "end_line"):
+            assert spiral[key] in spiral_members["segments"], (key, spiral_members)
+        assert spiral_sketch.SolvedOK and spiral_sketch.DoF == 6, (
+            spiral_sketch.DoF,
+            spiral_sketch.SolverMessage,
+        )
+
+        curve_before = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(spiral_sketch, 0)
+        ]
+        assert core.add_constraint(
+            spiral_sketch,
+            {"type": "Lock", "refs": [centre], "value": [10.0, 20.0, 0.0]},
+        ) is not None
+        assert core.add_constraint(
+            spiral_sketch,
+            {
+                "type": "AngleAxis",
+                "refs": [spiral["start_line"]],
+                "axis": 2,
+                "value": 60.0,
+            },
+        ) is not None
+        core.solve(spiral_sketch, recompute=True)
+        assert spiral_sketch.SolvedOK, spiral_sketch.SolverMessage
+        tilted = core.helices(spiral_sketch)[0]
+        normal = tuple(float(c) for c in tilted["normal"])
+        assert abs(abs(normal[2]) - 1.0) > 0.1, normal
+        reference = tuple(float(c) for c in tilted["reference"])
+        for row in core.constraints_of(spiral_sketch):
+            if row.get("type") == "ClockAngle":
+                assert _point_close(row["normal"], normal, 1e-6), row
+                assert _point_close(row["reference"], reference, 1e-6), row
+        curve_after = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(spiral_sketch, 0)
+        ]
+        assert len(curve_after) == len(curve_before)
+        for first_index, second_index in (
+            (0, len(curve_before) // 2),
+            (0, len(curve_before) - 1),
+            (len(curve_before) // 2, len(curve_before) - 1),
+        ):
+            assert abs(
+                math.dist(curve_before[first_index], curve_before[second_index])
+                - math.dist(curve_after[first_index], curve_after[second_index])
+            ) < 1e-4
+        points_after = [tuple(float(c) for c in point) for point in spiral_sketch.Points]
+        assert _point_close(curve_after[0], points_after[tilted["start_point"]], 1e-4)
+        assert _point_close(curve_after[-1], points_after[tilted["end_point"]], 1e-4)
+        steady = [tuple(float(c) for c in point) for point in spiral_sketch.Points]
+        core.solve(spiral_sketch, recompute=True)
+        assert spiral_sketch.SolvedOK, spiral_sketch.SolverMessage
+        assert all(
+            _point_close(new, old, 1e-5)
+            for new, old in zip(
+                [tuple(float(c) for c in point) for point in spiral_sketch.Points],
+                steady,
+            )
+        )
+        assert core.ungroup_group(spiral_sketch, spiral_group) == 1
+        assert core.groups(spiral_sketch) == []
+        core.solve(spiral_sketch, recompute=True)
+        assert spiral_sketch.SolvedOK, spiral_sketch.SolverMessage
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_grouped_helix_flags_shift_when_an_earlier_helix_is_deleted():
+    """GroupHelices follows helix indices when a helix is removed."""
+    document = App.newDocument("helix_group_reindex")
+    try:
+        sketch = core.create(document)
+        for offset in (0.0, 50.0):
+            a = core.add_point(sketch, (0, offset, 0))
+            b = core.add_point(sketch, (100, offset, 0))
+            line = core.add_segment(sketch, a, b)
+            core.add_helix(
+                sketch,
+                {
+                    "kind": "path",
+                    "path": [["Segment", line, False]],
+                    "hand": "Right",
+                    "pitch": 20.0,
+                    "start_radius": 8.0,
+                    "end_radius": 8.0,
+                },
+            )
+        core.solve(sketch, recompute=True)
+        assert core.group_elements(sketch, helices=[0]) == 1
+        assert core.group_elements(sketch, helices=[1]) == 2
+        assert core.group_membership(sketch, "Helix") == [1, 2]
+        assert core.delete_helix(sketch, 0) is True
+        assert core.group_membership(sketch, "Helix") == [2]
+        remaining = core.group_members(sketch, 2)
+        assert remaining["helices"] == [0], remaining
+        assert core.group_members(sketch, 1)["helices"] == [], core.groups(sketch)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+    finally:
+        App.closeDocument(document.Name)
 
 
 def main():
@@ -2365,6 +4203,108 @@ def test_a_sketch_with_no_degrees_of_freedom_is_fully_constrained():
     App.closeDocument(document.Name)
 
 
+def test_fixed_points_report_what_no_constraint_leaves_free():
+    """core.fixed_points names points held in every direction, and only those."""
+    document = App.newDocument("sketch3d_fixed_points")
+    sketch = core.create(document)
+    anchor = core.add_point(sketch, (0, 0, 0))
+    linked = core.add_point(sketch, (10, 0, 0))
+    free = core.add_point(sketch, (20, 0, 0))
+    assert core.fixed_points(sketch) == set()
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [anchor], "value": [0.0, 0.0, 0.0]}
+    )
+    core.add_constraint(sketch, {"type": "Coincident", "refs": [linked, anchor]})
+    core.solve(sketch, recompute=True)
+    assert not sketch.FullyConstrained
+    assert core.fixed_points(sketch) == {anchor, linked}
+    assert core.fixed_points(sketch, [linked]) == {linked}
+    assert core.fixed_points(sketch, [free]) == set()
+    assert core.fixed_points(sketch, []) == set()
+    App.closeDocument(document.Name)
+
+    # A circle locked by its centre and rim is fixed; a point held on its rim
+    # by OnCircle can still slide round, so it is not.
+    document = App.newDocument("sketch3d_fixed_circle")
+    sketch = core.create(document)
+    centre = core.add_point(sketch, (0, 0, 0))
+    rim = core.add_point(sketch, (20, 0, 0))
+    extra = core.add_point(sketch, (0, 20, 0))
+    core.add_circle(sketch, centre, rim, (0, 0, 1))
+    core.add_on_circle(sketch, extra, 0)
+    core.add_constraint(
+        sketch,
+        {
+            "type": "Lock",
+            "refs": [centre, rim],
+            "value": [0.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+        },
+    )
+    core.solve(sketch, recompute=True)
+    assert core.fixed_points(sketch) == {centre, rim}
+    App.closeDocument(document.Name)
+
+
+def test_fixed_elements_are_built_from_their_defining_points():
+    """Segments, arcs and circles count as fixed only by their own points."""
+    document = App.newDocument("sketch3d_fixed_elements")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (10, 0, 0))
+    loose = core.add_point(sketch, (20, 0, 0))
+    core.add_segment(sketch, first, second)
+    core.add_segment(sketch, second, loose)
+    start = core.add_point(sketch, (0, 20, 0))
+    middle = core.add_point(sketch, (10, 30, 0))
+    end = core.add_point(sketch, (20, 20, 0))
+    core.add_arc(sketch, start, middle, end)
+    centre = core.add_point(sketch, (40, 0, 0))
+    rim = core.add_point(sketch, (50, 0, 0))
+    rider = core.add_point(sketch, (40, 10, 0))
+    core.add_circle(sketch, centre, rim, (0, 0, 1))
+    core.add_on_circle(sketch, rider, 0)
+    for index in (first, second, start, middle, centre, rim):
+        core.add_constraint(
+            sketch,
+            {
+                "type": "Lock",
+                "refs": [index],
+                "value": [float(c) for c in sketch.Points[index]],
+            },
+        )
+    core.solve(sketch, recompute=True)
+    fixed = core.fixed_elements(sketch)
+    assert fixed == (
+        {first, second, start, middle, centre, rim},
+        {0},
+        set(),
+        {0},
+        set(),
+        set(),
+    ), fixed
+
+    # Locking the arc's last point fixes the whole arc.
+    core.add_constraint(
+        sketch,
+        {
+            "type": "Lock",
+            "refs": [end],
+            "value": [float(c) for c in sketch.Points[end]],
+        },
+    )
+    core.solve(sketch, recompute=True)
+    fixed = core.fixed_elements(sketch)
+    assert fixed == (
+        {first, second, start, middle, end, centre, rim},
+        {0},
+        {0},
+        {0},
+        set(),
+        set(),
+    ), fixed
+    App.closeDocument(document.Name)
+
+
 def test_a_zero_distance_counts_as_a_tie():
     """A distance of zero holds the two points together, not just their gap."""
     document = App.newDocument("sketch3d_zero_distance")
@@ -2440,22 +4380,184 @@ def test_a_collapsed_segment_has_no_edge_name():
     App.closeDocument(document.Name)
 
 
-def test_fully_constrained_geometry_is_drawn_green():
-    """The constrained colour replaces the geometry's own colour."""
+def test_fixed_geometry_is_drawn_green():
+    """Fixed points and elements turn green; mobile ones keep the sketch colour."""
     builder = nodes.SketchNodes()
     builder.update(points=[(0, 0, 0), (10, 0, 0)], segments=[(0, 1)])
     free = collect_colors(builder.geometry_root)
+    assert free and close_color(free[0], nodes.COLORS["line"]), free
+    assert len(free) == 2 and close_color(free[1], nodes.COLORS["point"]), free
 
+    # One fixed point: its dot turns green, while the segment stays mobile
+    # until both of its ends are fixed.
     builder.update(
         points=[(0, 0, 0), (10, 0, 0)],
         segments=[(0, 1)],
-        fully_constrained=True,
+        fixed_points=[0],
+    )
+    partly = collect_colors(builder.geometry_root)
+    assert len(partly) == 3, partly
+    assert close_color(partly[0], nodes.COLORS["line"]), partly
+    assert close_color(partly[1], nodes.COLORS["point"]), partly
+    assert close_color(partly[2], nodes.CONSTRAINED_COLOR), partly
+
+    # Both points and the segment fixed: the line and the dots turn green.
+    builder.update(
+        points=[(0, 0, 0), (10, 0, 0)],
+        segments=[(0, 1)],
+        fixed_points=[0, 1],
+        fixed_segments=[0],
     )
     finished = collect_colors(builder.geometry_root)
-
-    assert free and close_color(free[0], nodes.COLORS["line"]), free
-    assert finished and close_color(finished[0], nodes.CONSTRAINED_COLOR), finished
+    assert len(finished) == 2, finished
+    assert close_color(finished[0], nodes.CONSTRAINED_COLOR), finished
+    assert close_color(finished[1], nodes.CONSTRAINED_COLOR), finished
     assert not close_color(free[0], nodes.CONSTRAINED_COLOR), free
+
+
+def test_fixed_arcs_and_circles_are_drawn_green():
+    """Arcs and circles take the fixed colour too, beside a mobile profile."""
+    builder = nodes.SketchNodes()
+    builder.update(
+        points=[
+            (0, 0, 0),
+            (10, 0, 0),
+            (0, 10, 0),
+            (40, 0, 0),
+            (50, 0, 0),
+        ],
+        segments=[(0, 1)],
+        arcs=[(0, 1, 2)],
+        circles=[((40, 0, 0), (0, 0, 1), 10.0)],
+        fixed_arcs=[0],
+        fixed_circles=[0],
+    )
+    colours = collect_colors(builder.geometry_root)
+    # The mobile segment, the fixed arc and circle, and the mobile points.
+    assert len(colours) == 3, colours
+    assert close_color(colours[0], nodes.COLORS["line"]), colours
+    assert close_color(colours[1], nodes.CONSTRAINED_COLOR), colours
+    assert close_color(colours[2], nodes.COLORS["point"]), colours
+    assert collect_patterns(builder.geometry_root) == [], collect_patterns(
+        builder.geometry_root
+    )
+
+
+def test_fixed_construction_arcs_and_circles_keep_blue_dashes_while_open():
+    """Fixed construction curves stay blue and dashed, with no green line."""
+    builder = nodes.SketchNodes()
+    points = [
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 10, 0),
+        (40, 0, 0),
+        (50, 0, 0),
+    ]
+    builder.update(
+        points=points,
+        segments=[],
+        arcs=[(0, 1, 2)],
+        circles=[((40, 0, 0), (0, 0, 1), 10.0)],
+        construction_arcs=[True],
+        construction_circles=[True],
+        fixed_points=[0, 1, 2, 3, 4],
+        fixed_arcs=[0],
+        fixed_circles=[0],
+        editing=True,
+    )
+    colours = collect_colors(builder.geometry_root)
+    # The blue dashed arc and circle, then their fixed profile points.  No
+    # green line is drawn along a fixed construction curve.
+    assert len(colours) == 2, colours
+    assert close_color(colours[0], nodes.CONSTRUCTION_COLOR), colours
+    assert close_color(colours[1], nodes.CONSTRAINED_COLOR), colours
+    assert collect_patterns(builder.geometry_root) == [0x3333], collect_patterns(
+        builder.geometry_root
+    )
+
+    # With the panel closed construction is hidden entirely, green marks
+    # included.
+    builder.update(
+        points=points,
+        segments=[],
+        arcs=[(0, 1, 2)],
+        circles=[((40, 0, 0), (0, 0, 1), 10.0)],
+        construction_arcs=[True],
+        construction_circles=[True],
+        fixed_points=[0, 1, 2, 3, 4],
+        fixed_arcs=[0],
+        fixed_circles=[0],
+        editing=False,
+    )
+    colours = collect_colors(builder.geometry_root)
+    assert len(colours) == 1, colours
+    assert close_color(colours[0], nodes.CONSTRAINED_COLOR), colours
+    assert collect_patterns(builder.geometry_root) == [], collect_patterns(
+        builder.geometry_root
+    )
+
+
+def test_a_selected_construction_line_stands_apart_from_fixed_geometry():
+    """Selection is a wider hot-pink line drawn over the geometry."""
+    import pivy.coin as coin
+
+    builder = nodes.SketchNodes()
+    builder.update(
+        points=[(0, 0, 0), (10, 0, 0)],
+        segments=[(0, 1)],
+        construction_points=[True, True],
+        construction_segments=[True],
+        fixed_points=[0, 1],
+        fixed_segments=[0],
+        selected_points=[0, 1],
+        selected_segments=[0],
+        editing=True,
+    )
+    # The fixed construction line stays blue and dashed, with green rings round
+    # its fixed points; no green line runs along it.
+    geometry_colours = collect_colors(builder.geometry_root)
+    assert len(geometry_colours) == 3, geometry_colours
+    assert close_color(geometry_colours[0], nodes.CONSTRUCTION_COLOR), geometry_colours
+    assert close_color(geometry_colours[1], nodes.CONSTRAINED_COLOR), geometry_colours
+    assert close_color(geometry_colours[2], nodes.CONSTRUCTION_COLOR), geometry_colours
+    assert collect_patterns(builder.geometry_root) == [0x3333], collect_patterns(
+        builder.geometry_root
+    )
+
+    # The selection has its own colour, far from the geometry and fixed colours.
+    highlight = nodes.COLORS["highlight"]
+    for other in (
+        nodes.COLORS["line"],
+        nodes.CONSTRAINED_COLOR,
+        nodes.CONSTRUCTION_COLOR,
+    ):
+        assert max(abs(a - b) for a, b in zip(highlight, other)) > 0.3, (
+            highlight,
+            other,
+        )
+    assert builder.highlight_root.getNumChildren() == 2
+    selection_colours = collect_colors(builder.highlight_root)
+    assert len(selection_colours) == 2, selection_colours
+    assert all(close_color(colour, highlight) for colour in selection_colours)
+
+    # The selection is heavier than both the geometry and the fixed point ring.
+    point_style = builder.highlight_root.getChild(0).getChild(1)
+    line_style = builder.highlight_root.getChild(1).getChild(1)
+    assert isinstance(point_style, coin.SoDrawStyle)
+    assert isinstance(line_style, coin.SoDrawStyle)
+    point_size = point_style.pointSize.getValue()
+    line_width = line_style.lineWidth.getValue()
+    assert point_size > nodes.DEFAULT_POINT_PIXELS + nodes.FIXED_MARK_POINTS, point_size
+    assert line_width > 2.0, line_width
+    assert abs(point_size - (nodes.DEFAULT_POINT_PIXELS + nodes.HIGHLIGHT_POINT_EXTRA)) < 1e-5
+    assert abs(line_width - (2.0 + nodes.HIGHLIGHT_WIDTH_EXTRA)) < 1e-5
+
+    # The selection layer draws over the geometry: no depth test, no depth
+    # writes, so it cannot lose to the lines it covers.
+    depth = builder.highlight_layer.getChild(0)
+    assert isinstance(depth, coin.SoDepthBuffer)
+    assert not depth.getField("test").getValue()
+    assert not depth.getField("write").getValue()
 
 
 def test_a_segment_distance_measures_its_length():
@@ -2627,7 +4729,7 @@ def test_fillet_removes_the_angle_at_the_corner():
     core.add_segment(sketch, corner, 2)
     core.add_constraint(sketch, {"type": "Angle", "refs": [0, 1], "value": 90.0})
 
-    ok, message = core.fillet_corner(sketch, 0, 1, 3.0)
+    ok, message = core.fillet_corner(sketch, 0, 1, 3.0, keep_corner=False)
     assert ok, message
     # The corner is gone, so the angle measured at it cannot stay.  A Radius
     # row and two Tangent rows take its place: they hold the new arc at the
@@ -2802,6 +4904,32 @@ def test_a_fillet_without_the_option_still_deletes_the_corner():
     App.closeDocument(document.Name)
 
 
+def test_a_new_sketch_keeps_the_corner_by_default():
+    """A new sketch keeps the corner for both a fillet and a chamfer."""
+    for operation in ("fillet", "chamfer"):
+        document = App.newDocument("sketch3d_keep_default_" + operation)
+        sketch = core.create(document)
+        assert core.keep_corner_option(sketch)
+        assert sketch.KeepFilletCorner
+        corner = core.add_point(sketch, (0, 0, 0))
+        core.add_point(sketch, (10, 0, 0))
+        core.add_point(sketch, (0, 10, 0))
+        core.add_segment(sketch, corner, 1)
+        core.add_segment(sketch, corner, 2)
+        if operation == "fillet":
+            ok, message = core.fillet_corner(sketch, 0, 1, 2.0)
+        else:
+            ok, message = core.chamfer_corner(sketch, 0, 1, 2.0)
+        assert ok, message
+        assert core.is_construction(sketch, "Point", corner), core.construction(
+            sketch, "Point"
+        )
+        assert "construction point" in message, message
+        core.set_keep_corner_option(sketch, False)
+        assert not core.keep_corner_option(sketch)
+        App.closeDocument(document.Name)
+
+
 def test_a_fully_constrained_locked_corner_is_kept_in_place():
     """Deleting the corner would free its points, so it is kept instead."""
     document = App.newDocument("sketch3d_fillet_auto_keep")
@@ -2821,8 +4949,10 @@ def test_a_fully_constrained_locked_corner_is_kept_in_place():
     assert sketch.FullyConstrained, sketch.SolverMessage
     before = [tuple(float(c) for c in point) for point in sketch.Points]
 
-    # The option is off, but the corner carries the only locks that hold the
-    # arms; the fillet keeps it as construction rather than free the sketch.
+    # Turn the option off to check the automatic keep on a fully constrained
+    # sketch: the corner carries the only locks that hold the arms, so the
+    # fillet keeps it as construction rather than free the sketch.
+    core.set_keep_corner_option(sketch, False)
     assert not core.keep_fillet_corner(sketch)
     ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=None)
     assert ok, message
@@ -3322,6 +5452,7 @@ def test_a_kept_corner_keeps_a_fully_constrained_sketch_solved():
     """
     document = App.newDocument("sketch3d_fillet_kept_angle_into_corner")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     start = core.add_point(sketch, (-20, 0, 0))
     corner = core.add_point(sketch, (0, 0, 0))
     end = core.add_point(sketch, (10, 10, 0))
@@ -3339,7 +5470,8 @@ def test_a_kept_corner_keeps_a_fully_constrained_sketch_solved():
     assert report["ok"], sketch.SolverMessage
     assert sketch.FullyConstrained, sketch.SolverMessage
 
-    # The user's setting: a new row the sketch already holds is removed.
+    # Turn auto-remove on for the fillet: a new row the sketch already holds
+    # is removed.
     core.set_auto_remove_redundants(sketch, True)
     ok, message = core.fillet_corner(sketch, first, second, 2.0, keep_corner=True)
     assert ok, message
@@ -3414,6 +5546,7 @@ def test_an_angle_row_that_names_the_directions_keeps_them():
     """A direction row is not taken for the kept corner by the repair."""
     document = App.newDocument("sketch3d_fillet_direction_row")
     sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
     start = core.add_point(sketch, (-20, 0, 0))
     corner = core.add_point(sketch, (0, 0, 0))
     end = core.add_point(sketch, (10, 10, 0))
@@ -3643,6 +5776,345 @@ def test_a_fillet_keeps_a_fully_constrained_sketch_fully_constrained():
     App.closeDocument(document.Name)
 
 
+def test_deleting_an_element_of_a_large_equal_row_keeps_the_rest_equal():
+    """One element going drops its reference; the remaining ones stay equal."""
+    document = App.newDocument("sketch3d_large_equal_delete_segments")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 5, 0),
+        (4, 5, 0),
+        (0, 10, 0),
+        (7, 10, 0),
+    ):
+        core.add_point(sketch, position)
+    for first, second in ((0, 1), (2, 3), (4, 5)):
+        core.add_segment(sketch, first, second)
+    core.add_constraint(sketch, {"type": "EqualLength", "refs": [0, 1, 2]})
+
+    assert core.delete_segment(sketch, 1)
+    rows = core.constraints_of(sketch)
+    assert len(rows) == 1, rows
+    assert rows[0]["type"] == "EqualLength", rows[0]
+    assert rows[0]["refs"] == [0, 1], rows[0]
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    lengths = [core.segment_length(sketch, index) for index in range(2)]
+    assert all(length is not None for length in lengths), lengths
+    assert abs(lengths[0] - lengths[1]) < 1e-6, lengths
+    App.closeDocument(document.Name)
+
+    document = App.newDocument("sketch3d_large_equal_delete_circles")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (50, 0, 0),
+        (70, 0, 0),
+        (100, 0, 0),
+        (104, 0, 0),
+    ):
+        core.add_point(sketch, position)
+    for centre, rim in ((0, 1), (2, 3), (4, 5)):
+        core.add_circle(sketch, centre, rim, (0, 0, 1))
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualRadius",
+            "refs": [0, 1, 2],
+            "kinds": ["Circle", "Circle", "Circle"],
+        },
+    )
+
+    assert core.delete_circle(sketch, 0)
+    rows = core.constraints_of(sketch)
+    assert len(rows) == 1, rows
+    assert rows[0]["type"] == "EqualRadius", rows[0]
+    assert rows[0]["refs"] == [0, 1], rows[0]
+    assert rows[0]["kinds"] == ["Circle", "Circle"], rows[0]
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    radii = [core.element_radius(sketch, "Circle", index) for index in range(2)]
+    assert all(radius is not None for radius in radii), radii
+    assert abs(radii[0] - radii[1]) < 1e-6, radii
+    App.closeDocument(document.Name)
+
+
+def test_a_saved_equal_length_row_with_a_zero_length_segment_is_reported():
+    document = App.newDocument("sketch3d_large_equal_zero")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 5, 0),
+        (0, 5, 0),
+        (0, 10, 0),
+        (7, 10, 0),
+    ):
+        core.add_point(sketch, position)
+    for first, second in ((0, 1), (2, 3), (4, 5)):
+        core.add_segment(sketch, first, second)
+    core.add_constraint(sketch, {"type": "EqualLength", "refs": [0, 1, 2]})
+
+    report = core.solve(sketch)
+    assert not report["ok"], report
+    assert not sketch.SolvedOK, sketch.SolverMessage
+    assert "no length to compare" in sketch.SolverMessage, sketch.SolverMessage
+    # The other lines were left as drawn rather than pulled to zero.
+    first_length = core.segment_length(sketch, 0)
+    third_length = core.segment_length(sketch, 2)
+    assert first_length is not None and third_length is not None
+    assert abs(first_length - 10.0) < 1e-9, first_length
+    assert abs(third_length - 7.0) < 1e-9, third_length
+    App.closeDocument(document.Name)
+
+
+def test_deleting_an_element_of_a_mixed_equal_row_keeps_the_rest_equal():
+    """A mixed EqualLength row keeps the elements that stayed, with kinds."""
+    document = App.newDocument("sketch3d_mixed_equal_delete_segment")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 5, 0),
+        (1, 6, 0),
+        (2, 5, 0),
+        (20, 0, 0),
+        (21, 0, 0),
+    ):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+    core.add_arc(sketch, 2, 3, 4)
+    core.add_circle(sketch, 5, 6, (0, 0, 1))
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualLength",
+            "refs": [0, 0, 0],
+            "kinds": ["Segment", "Arc", "Circle"],
+        },
+    )
+
+    assert core.delete_segment(sketch, 0)
+    rows = core.constraints_of(sketch)
+    assert len(rows) == 1, rows
+    assert rows[0]["type"] == "EqualLength", rows[0]
+    assert rows[0]["refs"] == [0, 0], rows[0]
+    assert rows[0]["kinds"] == ["Arc", "Circle"], rows[0]
+    assert core.constraint_text(rows[0], sketch) == "Equal length A1, C1"
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    arc = core.element_length(sketch, "Arc", 0)
+    circle = core.element_length(sketch, "Circle", 0)
+    assert arc is not None and circle is not None, (arc, circle)
+    assert abs(arc - circle) < 1e-6, (arc, circle)
+    App.closeDocument(document.Name)
+
+    document = App.newDocument("sketch3d_mixed_equal_delete_arc")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 5, 0),
+        (1, 6, 0),
+        (2, 5, 0),
+        (20, 0, 0),
+        (21, 0, 0),
+    ):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+    core.add_arc(sketch, 2, 3, 4)
+    core.add_circle(sketch, 5, 6, (0, 0, 1))
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualLength",
+            "refs": [0, 0, 0],
+            "kinds": ["Segment", "Arc", "Circle"],
+        },
+    )
+
+    assert core.delete_arc(sketch, 0)
+    rows = core.constraints_of(sketch)
+    assert len(rows) == 1, rows
+    assert rows[0]["type"] == "EqualLength", rows[0]
+    assert rows[0]["refs"] == [0, 0], rows[0]
+    assert rows[0]["kinds"] == ["Segment", "Circle"], rows[0]
+    assert core.constraint_text(rows[0], sketch) == "Equal length S1, C1"
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    line = core.element_length(sketch, "Segment", 0)
+    circle = core.element_length(sketch, "Circle", 0)
+    assert line is not None and circle is not None, (line, circle)
+    assert abs(line - circle) < 1e-6, (line, circle)
+    App.closeDocument(document.Name)
+
+
+def test_a_saved_mixed_equal_length_row_with_a_flat_arc_is_reported():
+    document = App.newDocument("sketch3d_mixed_equal_zero")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 5, 0),
+        (1, 5, 0),
+        (2, 5, 0),
+    ):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+    core.add_arc(sketch, 2, 3, 4)
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualLength",
+            "refs": [0, 0],
+            "kinds": ["Segment", "Arc"],
+        },
+    )
+
+    report = core.solve(sketch)
+    assert not report["ok"], report
+    assert not sketch.SolvedOK, sketch.SolverMessage
+    assert "no length to compare" in sketch.SolverMessage, sketch.SolverMessage
+    line = core.segment_length(sketch, 0)
+    assert line is not None and abs(line - 10.0) < 1e-9, line
+    App.closeDocument(document.Name)
+
+
+def test_a_locked_impossible_mixed_equal_row_names_the_equal_length():
+    document = App.newDocument("sketch3d_mixed_equal_locked_conflict")
+    sketch = core.create(document)
+    core.set_auto_remove_redundants(sketch, False)
+    for position in (
+        (0, 0, 0),
+        (2, 0, 0),
+        (0, 5, 0),
+        (2.5, 8, 0),
+        (5, 5, 0),
+    ):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+    core.add_arc(sketch, 2, 3, 4)
+    for index in range(5):
+        core.add_constraint(
+            sketch,
+            {
+                "type": "Lock",
+                "refs": [index],
+                "value": list(sketch.Points[index]),
+            },
+        )
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualLength",
+            "refs": [0, 0],
+            "kinds": ["Segment", "Arc"],
+        },
+    )
+
+    report = core.solve(sketch)
+    assert not report["ok"], report
+    assert "Cannot satisfy" in sketch.SolverMessage, sketch.SolverMessage
+    assert "EqualLength" in sketch.SolverMessage, sketch.SolverMessage
+    App.closeDocument(document.Name)
+
+
+def test_a_fillet_keeps_a_mixed_equal_row_and_adds_a_distance():
+    """Trimming both arms leaves the arc and circle equal, plus a distance."""
+    document = App.newDocument("sketch3d_fillet_mixed_equal")
+    sketch = core.create(document)
+    for position in (
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 10, 0),
+        (0, 20, 0),
+        (1, 21, 0),
+        (2, 20, 0),
+        (10, 20, 0),
+        (11, 20, 0),
+    ):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+    core.add_segment(sketch, 0, 2)
+    core.add_arc(sketch, 3, 4, 5)
+    core.add_circle(sketch, 6, 7, (0, 0, 1))
+    core.add_constraint(
+        sketch,
+        {
+            "type": "EqualLength",
+            "refs": [0, 1, 0, 0],
+            "kinds": ["Segment", "Segment", "Arc", "Circle"],
+        },
+    )
+
+    ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
+    assert ok, message
+    rows = core.constraints_of(sketch)
+    equal_rows = [row for row in rows if row.get("type") == "EqualLength"]
+    assert len(equal_rows) == 1, rows
+    assert equal_rows[0]["kinds"] == ["Arc", "Circle"], equal_rows[0]
+    assert len(equal_rows[0]["refs"]) == 2, equal_rows[0]
+    distances = [row for row in rows if row.get("type") == "Distance"]
+    assert len(distances) == 1, rows
+    assert abs(distances[0]["value"] - 8.0) < 1e-6, distances[0]
+    App.closeDocument(document.Name)
+
+
+def test_a_fillet_keeps_a_large_equal_row_fully_constrained():
+    """One arm trimmed from a three-segment equal row leaves the guides equal."""
+    document = App.newDocument("sketch3d_fillet_large_equal")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    along_x = core.add_point(sketch, (10, 0, 0))
+    along_y = core.add_point(sketch, (0, 10, 0))
+    guide_a_start = core.add_point(sketch, (0, 20, 0))
+    guide_a_end = core.add_point(sketch, (10, 20, 0))
+    guide_b_start = core.add_point(sketch, (0, 30, 0))
+    guide_b_end = core.add_point(sketch, (10, 30, 0))
+    first = core.add_segment(sketch, corner, along_x)
+    second = core.add_segment(sketch, corner, along_y)
+    guide_a = core.add_segment(sketch, guide_a_start, guide_a_end)
+    guide_b = core.add_segment(sketch, guide_b_start, guide_b_end)
+    core.add_constraint(sketch, {"type": "ParallelAxis", "refs": [first], "axis": 0})
+    core.add_constraint(sketch, {"type": "ParallelAxis", "refs": [second], "axis": 1})
+    for index in (corner, along_x, along_y, guide_a_start, guide_b_start):
+        core.add_constraint(
+            sketch,
+            {"type": "Lock", "refs": [index], "value": list(sketch.Points[index])},
+        )
+    for start, end in ((guide_a_start, guide_a_end), (guide_b_start, guide_b_end)):
+        core.add_constraint(sketch, {"type": "AlignY", "refs": [start, end]})
+        core.add_constraint(sketch, {"type": "OnPlane", "refs": [end]})
+    core.add_constraint(
+        sketch, {"type": "EqualLength", "refs": [first, guide_a, guide_b]}
+    )
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    assert sketch.FullyConstrained, sketch.SolverMessage
+
+    ok, message = core.fillet_corner(sketch, first, second, 2.0, keep_corner=False)
+    assert ok, message
+    assert "equal-length constraint" in message, message
+    assert sketch.FullyConstrained and int(sketch.DoF) == 0, (
+        sketch.DoF,
+        sketch.SolverMessage,
+    )
+    rows = core.constraints_of(sketch)
+    equal_rows = [row for row in rows if row.get("type") == "EqualLength"]
+    assert len(equal_rows) == 1, rows
+    assert set(equal_rows[0]["refs"]) == {guide_a, guide_b}, equal_rows[0]
+    lengths = [
+        core.segment_length(sketch, guide_a),
+        core.segment_length(sketch, guide_b),
+    ]
+    assert all(length is not None for length in lengths), lengths
+    assert abs(lengths[0] - 10.0) < 1e-9, lengths
+    assert abs(lengths[1] - 10.0) < 1e-9, lengths
+    App.closeDocument(document.Name)
+
+
 def test_a_solve_puts_a_two_armed_limit_fillet_back_on_the_short_way():
     """Both arms used up: the Radius row marks the arc with no Tangent left."""
     document = App.newDocument("sketch3d_fillet_limit_short_way")
@@ -3822,7 +6294,7 @@ def test_fillet_rounds_a_corner():
     assert problem == "", problem
     assert abs(limit - 10.0) < 1e-9, limit  # a right angle: the whole arm
 
-    ok, message = core.fillet_corner(sketch, first, second, 2.0)
+    ok, message = core.fillet_corner(sketch, first, second, 2.0, keep_corner=False)
     assert ok, message
     assert "arc" in message, message
 
@@ -4027,7 +6499,7 @@ def test_deleting_a_point_before_the_arc_moves_its_indices():
     core.add_point(sketch, (0, 10, 0))
     core.add_segment(sketch, 0, 1)
     core.add_segment(sketch, 0, 2)
-    core.fillet_corner(sketch, 0, 1, 2.0)
+    core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
     assert core.arcs(sketch) == [(2, 3, 4)], core.arcs(sketch)
 
     # The far end of the first arm goes, taking that arm with it; the arc keeps
@@ -4109,7 +6581,7 @@ def test_a_sketch_without_the_arcs_property_can_still_be_filleted():
     sketch.removeProperty("Arcs")
     assert not hasattr(sketch, "Arcs")
 
-    ok, message = core.fillet_corner(sketch, 0, 1, 2.0)
+    ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
     assert ok, message
     assert core.arcs(sketch) == [(2, 3, 4)], core.arcs(sketch)
     document.recompute()
@@ -4387,7 +6859,7 @@ def test_chamfer_cuts_a_corner():
     assert problem == "", problem
     assert abs(limit - 10.0) < 1e-9, limit  # a right angle: the shorter arm
 
-    ok, message = core.chamfer_corner(sketch, first, second, 3.0)
+    ok, message = core.chamfer_corner(sketch, first, second, 3.0, keep_corner=False)
     assert ok, message
 
     points = [tuple(float(c) for c in point) for point in sketch.Points]
@@ -4430,7 +6902,7 @@ def test_chamfer_removes_constraints_that_used_the_corner():
         sketch, {"type": "Distance", "refs": [along_x, along_y], "value": 14.0}
     )
 
-    ok, message = core.chamfer_corner(sketch, first, second, 2.0)
+    ok, message = core.chamfer_corner(sketch, first, second, 2.0, keep_corner=False)
     assert ok, message
     assert "constraint" in message, message
 
@@ -4503,6 +6975,285 @@ def test_chamfer_at_the_limit_uses_the_arm_up():
     App.closeDocument(document.Name)
 
 
+def test_a_chamfer_can_keep_the_corner_and_its_constraints():
+    """A kept chamfer corner stays construction and its rows stay attached."""
+    document = App.newDocument("sketch3d_chamfer_keep_corner")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    along_x = core.add_point(sketch, (10, 0, 0))
+    along_y = core.add_point(sketch, (0, 10, 0))
+    core.add_segment(sketch, corner, along_x)
+    core.add_segment(sketch, corner, along_y)
+    for index in range(3):
+        core.add_constraint(
+            sketch,
+            {"type": "Lock", "refs": [index], "value": list(sketch.Points[index])},
+        )
+
+    ok, message = core.chamfer_corner(sketch, 0, 1, 3.0, keep_corner=True)
+    assert ok, message
+    assert "construction point" in message, message
+
+    points = [tuple(float(c) for c in point) for point in sketch.Points]
+    assert len(points) == 5, points
+    # The corner is still there at the same spot, and it is construction now.
+    assert max(abs(value) for value in points[corner]) < 1e-12, points[corner]
+    assert core.is_construction(sketch, "Point", corner), core.construction(
+        sketch, "Point"
+    )
+    # Both arms are cut away from it, and one straight segment joins the cuts.
+    pairs = core.segments(sketch)
+    assert len(pairs) == 3, pairs
+    assert all(corner not in pair for pair in pairs), pairs
+    assert any(math.dist(point, (3.0, 0.0, 0.0)) < 1e-9 for point in points), points
+    assert any(math.dist(point, (0.0, 3.0, 0.0)) < 1e-9 for point in points), points
+
+    rows = core.constraints_of(sketch)
+    assert [row["type"] for row in rows] == [
+        "Lock",
+        "Lock",
+        "Lock",
+        "OnSegment",
+        "OnSegment",
+        "Distance",
+        "Distance",
+    ], rows
+    assert [row["refs"] for row in rows[:3]] == [[0], [1], [2]], rows[:3]
+    assert [row["refs"] for row in rows[3:5]] == [[0, 0], [0, 1]], rows[3:5]
+    assert all(row["kinds"] == ["Point", "Segment"] for row in rows[3:5]), rows[3:5]
+    assert core.constraint_text(rows[3], sketch) == "P1 on line S1"
+    assert all(abs(row["value"] - 3.0) < 1e-12 for row in rows[5:]), rows[5:]
+
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    after = [tuple(float(c) for c in point) for point in sketch.Points]
+    # The kept corner still lies on the endless line of each trimmed arm.
+    for start, end in core.segments(sketch)[:2]:
+        line = geometry.unit(geometry.sub(after[end], after[start]))
+        offset = geometry.sub(after[corner], after[start])
+        across = geometry.sub(
+            offset, geometry.scale(line, geometry.dot(offset, line))
+        )
+        assert geometry.length(across) < 1e-6, across
+    document.recompute()
+    assert len(sketch.Shape.Edges) == 3, sketch.Shape.Edges
+    App.closeDocument(document.Name)
+
+
+def test_a_kept_chamfer_corner_keeps_its_dimension():
+    """A distance to the old corner still measures the kept point."""
+    document = App.newDocument("sketch3d_chamfer_keep_dimension")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (0, 10, 0))
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+    core.add_constraint(
+        sketch, {"type": "Distance", "refs": [corner, 2], "value": 10.0}
+    )
+
+    ok, message = core.chamfer_corner(sketch, 0, 1, 2.0, keep_corner=True)
+    assert ok, message
+    rows = core.constraints_of(sketch)
+    distances = [
+        row
+        for row in rows
+        if row["type"] == "Distance" and row["refs"] == [corner, 2]
+    ]
+    assert len(distances) == 1, rows
+
+    # The row is still live: a new value moves the far end, and the chamfer
+    # follows it instead of the row being gone.
+    index = rows.index(distances[0])
+    assert core.set_constraint_value(sketch, index, 12.0)
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    points = [tuple(float(c) for c in point) for point in sketch.Points]
+    length = geometry.length(geometry.sub(points[corner], points[2]))
+    assert abs(length - 12.0) < 1e-6, length
+    App.closeDocument(document.Name)
+
+
+def test_a_chamfer_without_the_option_still_deletes_the_corner():
+    """The old behavior stays when keeping is off; the option applies to chamfers."""
+    document = App.newDocument("sketch3d_chamfer_keep_off")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (0, 10, 0))
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [corner], "value": [0.0, 0.0, 0.0]}
+    )
+
+    ok, message = core.chamfer_corner(sketch, 0, 1, 2.0, keep_corner=False)
+    assert ok, message
+    assert len(sketch.Points) == 4, len(sketch.Points)
+    assert not any(
+        core.is_construction(sketch, "Point", index)
+        for index in range(len(sketch.Points))
+    )
+    assert core.constraints_of(sketch) == []
+    assert "constraint" in message, message
+
+    # The sketch option turns keeping on for a chamfer too.
+    other = core.create(document)
+    kept = core.add_point(other, (0, 0, 0))
+    core.add_point(other, (10, 0, 0))
+    core.add_point(other, (0, 10, 0))
+    core.add_segment(other, kept, 1)
+    core.add_segment(other, kept, 2)
+    core.set_keep_fillet_corner(other, True)
+    ok, message = core.chamfer_corner(other, 0, 1, 2.0)
+    assert ok, message
+    assert len(other.Points) == 5, len(other.Points)
+    assert core.is_construction(other, "Point", kept)
+    assert "construction point" in message, message
+    App.closeDocument(document.Name)
+
+
+def test_a_fully_constrained_locked_chamfer_corner_is_kept_in_place():
+    """Deleting it would take its rows away, so the chamfer keeps it too."""
+    document = App.newDocument("sketch3d_chamfer_auto_keep")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (0, 10, 0))
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+    for index in range(3):
+        core.add_constraint(
+            sketch,
+            {"type": "Lock", "refs": [index], "value": list(sketch.Points[index])},
+        )
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    assert sketch.FullyConstrained, sketch.SolverMessage
+    before = [tuple(float(c) for c in point) for point in sketch.Points]
+
+    core.set_keep_corner_option(sketch, False)
+    assert not core.keep_fillet_corner(sketch)
+    ok, message = core.chamfer_corner(sketch, 0, 1, 2.0)
+    assert ok, message
+    assert "so the sketch stays fully constrained" in message, message
+    assert "still fully constrained" in message, message
+    assert core.is_construction(sketch, "Point", corner), core.construction(
+        sketch, "Point"
+    )
+    assert sketch.SolvedOK and sketch.FullyConstrained, sketch.SolverMessage
+    assert int(sketch.DoF) == 0, (sketch.DoF, sketch.SolverMessage)
+    after = [tuple(float(c) for c in point) for point in sketch.Points]
+    for index, position in enumerate(before):
+        assert geometry.length(geometry.sub(position, after[index])) < 1e-12, (
+            index,
+            position,
+            after[index],
+        )
+    rows = core.constraints_of(sketch)
+    assert [row["type"] for row in rows] == [
+        "Lock",
+        "Lock",
+        "Lock",
+        "OnSegment",
+        "OnSegment",
+        "Distance",
+        "Distance",
+    ], rows
+    App.closeDocument(document.Name)
+
+
+def test_a_kept_chamfer_corner_at_the_limit_ties_the_arm_that_is_left():
+    """With one arm used up the corner stays, held on the arm that is left."""
+    document = App.newDocument("sketch3d_chamfer_keep_one_arm")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (0, 20, 0))
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+
+    limit, problem = core.chamfer_limit(sketch, 0, 1)
+    assert problem == "", problem
+    ok, message = core.chamfer_corner(sketch, 0, 1, limit, keep_corner=True)
+    assert ok, message
+    # Three old points and one new one: the corner stays, the short arm goes.
+    assert len(sketch.Points) == 4, len(sketch.Points)
+    assert core.is_construction(sketch, "Point", corner), core.construction(
+        sketch, "Point"
+    )
+    assert core.segments(sketch) == [(3, 2), (1, 3)], core.segments(sketch)
+    rows = core.constraints_of(sketch)
+    assert [row["type"] for row in rows] == ["OnSegment", "Distance"], rows
+    assert rows[0]["refs"] == [0, 0], rows[0]
+    assert core.constraint_text(rows[0], sketch) == "P1 on line S1"
+    assert rows[1]["refs"] == [0, 3], rows[1]
+    assert abs(rows[1]["value"] - limit) < 1e-12, rows[1]
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    App.closeDocument(document.Name)
+
+
+def test_a_kept_chamfer_corner_goes_when_both_arms_are_used_up():
+    """No leg is left to hold the corner on, so it is deleted as before."""
+    document = App.newDocument("sketch3d_chamfer_keep_no_arm")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (0, 10, 0))
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+
+    limit, problem = core.chamfer_limit(sketch, 0, 1)
+    assert problem == "", problem
+    ok, message = core.chamfer_corner(sketch, 0, 1, limit, keep_corner=True)
+    assert ok, message
+    assert len(sketch.Points) == 2, len(sketch.Points)
+    assert not any(
+        core.is_construction(sketch, "Point", index)
+        for index in range(len(sketch.Points))
+    )
+    assert core.segments(sketch) == [(0, 1)], core.segments(sketch)
+    assert "construction point" not in message, message
+    App.closeDocument(document.Name)
+
+
+def test_a_kept_chamfer_corner_keeps_the_angle_between_the_arms():
+    """The angle row still measures the angle at the kept corner."""
+    document = App.newDocument("sketch3d_chamfer_keep_angle")
+    sketch = core.create(document)
+    corner = core.add_point(sketch, (0, 0, 0))
+    core.add_point(sketch, (10, 0, 0))
+    core.add_point(sketch, (10, 10, 0))  # a 45 degree corner
+    core.add_segment(sketch, corner, 1)
+    core.add_segment(sketch, corner, 2)
+    core.add_constraint(sketch, {"type": "Angle", "refs": [0, 1], "value": 45.0})
+
+    ok, message = core.chamfer_corner(sketch, 0, 1, 2.0, keep_corner=True)
+    assert ok, message
+    angles = [row for row in core.constraints_of(sketch) if row["type"] == "Angle"]
+    assert len(angles) == 1, core.constraints_of(sketch)
+    assert angles[0]["refs"] == [0, 1], angles[0]
+    assert angles[0].get("corner") == corner, angles[0]
+    report = core.solve(sketch)
+    assert report["ok"], sketch.SolverMessage
+    points = [tuple(float(c) for c in point) for point in sketch.Points]
+    pairs = core.segments(sketch)
+    # Read the angle from the kept corner out along each trimmed arm: its far
+    # end is the old point that is not the corner (the cut points are new).
+    far_ends = []
+    for pair in pairs[:2]:
+        far_ends.append(
+            next(index for index in pair if index < 3 and index != corner)
+        )
+    away_a = geometry.unit(geometry.sub(points[far_ends[0]], points[corner]))
+    away_b = geometry.unit(geometry.sub(points[far_ends[1]], points[corner]))
+    angle = math.degrees(geometry.angle_between(away_a, away_b))
+    assert abs(angle - 45.0) < 1e-6, angle
+    App.closeDocument(document.Name)
+
+
 def test_fillet_at_the_limit_starts_and_ends_on_the_arms():
     import math
 
@@ -4552,7 +7303,7 @@ def test_a_fillet_at_the_limit_ties_the_arm_that_is_left():
 
     limit, problem = core.fillet_limit(sketch, short, long_arm)
     assert problem == "", problem
-    ok, message = core.fillet_corner(sketch, short, long_arm, limit)
+    ok, message = core.fillet_corner(sketch, short, long_arm, limit, keep_corner=False)
     assert ok, message
     # The short arm is used up, so the long arm moves down one index; the one
     # Tangent row has to name it there.
@@ -4580,7 +7331,7 @@ def test_a_fillet_at_the_limit_ties_the_arm_that_is_left():
     short_second = core.add_segment(other, corner, 2)
     limit, problem = core.fillet_limit(other, long_first, short_second)
     assert problem == "", problem
-    ok, message = core.fillet_corner(other, long_first, short_second, limit)
+    ok, message = core.fillet_corner(other, long_first, short_second, limit, keep_corner=False)
     assert ok, message
     # The long arm was stored from the corner out, so it still is: the corner
     # goes and its end becomes the tangent point, in its own place.
@@ -4672,7 +7423,7 @@ def test_a_used_up_arm_keeps_the_other_segments_straight():
     limit, problem = core.chamfer_limit(sketch, short, long_arm)
     assert problem == "", problem
     assert abs(limit - 10.0) < 1e-9, limit
-    ok, message = core.chamfer_corner(sketch, short, long_arm, limit)
+    ok, message = core.chamfer_corner(sketch, short, long_arm, limit, keep_corner=False)
     assert ok, message
 
     remaining = core.constraints_of(sketch)
@@ -4694,7 +7445,9 @@ def test_the_sketch_maps_into_a_2d_sketch():
 
     The Sketcher's external geometry only accepts a ``Part::Feature``, so the
     sketch keeps a hidden Part feature with the same shape, and the 3D view
-    selects that one; this is what the click-selection hands over.
+    selects that one; this is what the click-selection hands over.  The
+    carrier is a ``Part::FeaturePython`` so a Python view provider can veto
+    its deletion while the sketch is open.
     """
     document = App.newDocument("map_into_2d")
     sketch = core.create(document)
@@ -4707,7 +7460,8 @@ def test_the_sketch_maps_into_a_2d_sketch():
 
     carrier = core.shape_carrier(sketch)
     assert carrier is not None, carrier
-    assert carrier.TypeId == "Part::Feature", carrier.TypeId
+    assert carrier.TypeId == "Part::FeaturePython", carrier.TypeId
+    assert carrier.isDerivedFrom("Part::Feature"), carrier.TypeId
     assert carrier is not sketch
     assert len(carrier.Shape.Edges) == 2, carrier.Shape.Edges
     assert len(carrier.Shape.Vertexes) == 7, carrier.Shape.Vertexes
@@ -4748,10 +7502,21 @@ def test_the_mirror_resolves_back_to_its_sketch():
     assert core.sketch_of_carrier(sketch) is None
     # Asking twice keeps the same mirror, and dropping the sketch drops it too.
     assert core.ensure_shape_carrier(sketch) is carrier
-    assert len([obj for obj in document.Objects if obj.TypeId == "Part::Feature"]) == 1
+    assert (
+        len(
+            [
+                obj
+                for obj in document.Objects
+                if obj.TypeId == "Part::FeaturePython"
+            ]
+        )
+        == 1
+    )
     core.remove_shape_carrier(sketch)
     assert core.shape_carrier(sketch) is None
-    assert [obj for obj in document.Objects if obj.TypeId == "Part::Feature"] == []
+    assert [
+        obj for obj in document.Objects if obj.TypeId == "Part::FeaturePython"
+    ] == []
 
     App.closeDocument(document.Name)
 
@@ -4960,6 +7725,147 @@ def test_lock_rows_pin_the_selected_elements():
     assert [row["refs"] for row in rows] == [[1]], rows
     assert core.lock_rows(sketch, points=[0]) == []
     App.closeDocument(document.Name)
+
+
+def test_toggle_lock_locks_free_points_and_unlocks_locked_ones():
+    document = App.newDocument("toggle_lock")
+    sketch = core.create(document)
+    for position in ((0, 0, 0), (10, 0, 0), (20, 0, 0)):
+        core.add_point(sketch, position)
+    core.add_segment(sketch, 0, 1)
+
+    # Locking the segment pins both ends; the same call unlocks them again.
+    assert core.toggle_lock(sketch, segment_indices=[0]) == (2, True)
+    assert core.constraints_of(sketch)[0]["refs"] == [0, 1]
+    assert core.locked_points(sketch) == {0, 1}
+    assert core.toggle_lock(sketch, segment_indices=[0]) == (2, False)
+    assert core.constraints_of(sketch) == []
+    assert core.locked_points(sketch) == set()
+
+    # A mixed selection locks only its free points: point 0 is held and point
+    # 1 is free, so one press adds a row for point 1 alone.
+    core.toggle_lock(sketch, points=[0])
+    assert core.toggle_lock(sketch, points=[0, 1]) == (1, True)
+    assert [row["refs"] for row in core.constraints_of(sketch)] == [[0], [1]]
+    # Every selected point is locked now, so the same press unlocks both.
+    assert core.toggle_lock(sketch, points=[0, 1]) == (2, False)
+    assert core.constraints_of(sketch) == []
+
+    # A row that holds two points gives up one selected end and keeps the
+    # other locked with its own value triple.
+    core.add_constraint(
+        sketch,
+        {
+            "type": "Lock",
+            "refs": [1, 2],
+            "value": [10.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+        },
+    )
+    assert core.toggle_lock(sketch, points=[1]) == (1, False)
+    rows = core.constraints_of(sketch)
+    assert rows == [
+        {"type": "Lock", "refs": [2], "value": [20.0, 0.0, 0.0]}
+    ], rows
+    assert core.toggle_lock(sketch, points=[2]) == (1, False)
+    assert core.constraints_of(sketch) == []
+
+    # The origin has no lock to add or remove.
+    assert core.toggle_lock(sketch, points=[core.ORIGIN, 99]) == (0, False)
+    assert core.constraints_of(sketch) == []
+    App.closeDocument(document.Name)
+
+
+def test_toggle_lock_unlocks_when_other_selected_points_are_already_fixed():
+    """A hold-by-constraint point counts as held, so Lock unlocks the Lock row."""
+    document = App.newDocument("toggle_lock_mixed_fixed")
+    try:
+        sketch = core.create(document)
+        locked_point = core.add_point(sketch, (20, 0, 0))
+        pinned_origin = core.add_point(sketch, (10, 0, 0))
+        core.add_constraint(
+            sketch,
+            {
+                "type": "Lock",
+                "refs": [locked_point],
+                "value": [20.0, 0.0, 0.0],
+            },
+        )
+        core.add_constraint(
+            sketch,
+            {"type": "Coincident", "refs": [pinned_origin, core.ORIGIN]},
+        )
+        report = core.solve(sketch)
+        assert report["ok"], sketch.SolverMessage
+        assert core.fixed_points(sketch) == {locked_point, pinned_origin}
+
+        count, locked = core.toggle_lock(
+            sketch, points=[locked_point, pinned_origin]
+        )
+        assert (count, locked) == (1, False)
+        assert core.locked_points(sketch) == set()
+        assert [row["type"] for row in core.constraints_of(sketch)] == [
+            "Coincident"
+        ]
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_a_locked_filleted_chain_unlocks_in_one_action_with_auto_remove_on():
+    """A long locked chain fillets; selecting all of it then unlocks every Lock."""
+    document = App.newDocument("sketch3d_fillet_then_unlock")
+    try:
+        sketch = core.create(document)
+        core.set_auto_remove_redundants(sketch, True)
+        positions = (
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 10, 0),
+            (20, 10, 0),
+            (20, 20, 0),
+            (30, 20, 0),
+        )
+        for position in positions:
+            core.add_point(sketch, position)
+        for index in range(len(positions) - 1):
+            core.add_segment(sketch, index, index + 1)
+        for index in range(len(positions)):
+            core.add_constraint(
+                sketch,
+                {
+                    "type": "Lock",
+                    "refs": [index],
+                    "value": list(sketch.Points[index]),
+                },
+            )
+        report = core.solve(sketch)
+        assert report["ok"], sketch.SolverMessage
+        assert sketch.FullyConstrained, sketch.SolverMessage
+
+        ok, message = core.fillet_chain(sketch, list(range(5)), 2.0)
+        assert ok, message
+        assert len(core.arcs(sketch)) == 4, core.arcs(sketch)
+        rows = core.constraints_of(sketch)
+        # Auto-remove stays on, and both kept-corner rows survive at each
+        # rounded corner: they are part of the new shape, not redundant rows.
+        on_segment = [row for row in rows if row["type"] == "OnSegment"]
+        assert len(on_segment) == 8, rows
+        assert core.locked_points(sketch) == set(range(6))
+        all_points = list(range(len(sketch.Points)))
+        all_segments = list(range(len(core.segments(sketch))))
+        assert core.fixed_points(sketch) == set(all_points)
+
+        count, locked = core.toggle_lock(
+            sketch,
+            points=all_points,
+            segment_indices=all_segments,
+        )
+        assert (count, locked) == (6, False)
+        assert core.locked_points(sketch) == set()
+        assert not [
+            row for row in core.constraints_of(sketch) if row["type"] == "Lock"
+        ]
+    finally:
+        App.closeDocument(document.Name)
 
 
 def test_a_lock_moves_with_its_points_when_an_index_shifts():
@@ -5561,7 +8467,7 @@ def test_a_joint_perpendicular_at_the_far_end_survives_a_fillet():
             "kinds": ["Arc", "Segment"],
         },
     )
-    ok, message = core.fillet_corner(sketch, 0, 1, 2.0)
+    ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
     assert ok, message
     document.recompute()
     rows = [
@@ -5726,9 +8632,9 @@ def test_a_fillet_or_chamfer_takes_a_circle_on_the_corner_with_it():
         core.add_segment(sketch, corner, up)
         core.add_circle(sketch, corner, right, (0, 0, 1))
         if operation == "fillet":
-            core.fillet_corner(sketch, 0, 1, 2.0)
+            core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
         else:
-            core.chamfer_corner(sketch, 0, 1, 2.0)
+            core.chamfer_corner(sketch, 0, 1, 2.0, keep_corner=False)
         document.recompute()
         assert core.circles(sketch) == [], core.circles(sketch)
         assert core.circle_normals(sketch) == [], core.circle_normals(sketch)
@@ -6102,7 +9008,7 @@ def test_an_on_segment_row_follows_a_fillet():
     extra = core.add_point(sketch, (5, 5, 0))
     core.add_on_segment(sketch, extra, first)
 
-    ok, message = core.fillet_corner(sketch, first, second, 2.0)
+    ok, message = core.fillet_corner(sketch, first, second, 2.0, keep_corner=False)
     assert ok, message
     row = core.constraints_of(sketch)[0]
     assert row["type"] == "OnSegment", row
@@ -6127,7 +9033,7 @@ def test_an_on_arc_row_goes_with_an_arc_the_fillet_removes():
 
     # The arc runs through the corner the fillet removes, so it goes, and the
     # row that held a point on it goes too.
-    ok, message = core.fillet_corner(sketch, first, second, 2.0)
+    ok, message = core.fillet_corner(sketch, first, second, 2.0, keep_corner=False)
     assert ok, message
     assert [
         row for row in core.constraints_of(sketch) if row["type"] == "OnArc"
@@ -6933,7 +9839,7 @@ def test_filleting_a_corner_drops_the_on_circle_row_for_that_point():
     # follows both points down a place.
     core.add_on_circle(sketch, corner, circle)
 
-    ok, message = core.fillet_corner(sketch, 0, 1, 2.0)
+    ok, message = core.fillet_corner(sketch, 0, 1, 2.0, keep_corner=False)
     assert ok, message
     assert core.circles(sketch) != [], core.circles(sketch)
     rows = core.constraints_of(sketch)
@@ -7004,6 +9910,4321 @@ def test_a_circle_is_drawn_as_a_closed_loop():
     assert collect_coordinates(builder.geometry_root) == [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], (
         collect_coordinates(builder.geometry_root)
     )
+
+
+def test_named_constraints_and_expressions_drive_geometry():
+    """A named dimension can drive another one, and errors are refused."""
+    document = App.newDocument("named_expressions")
+    sketch = core.create(document)
+    a = core.add_point(sketch, (0, 0, 0))
+    b = core.add_point(sketch, (10, 0, 0))
+    c = core.add_point(sketch, (20, 0, 0))
+    core.add_segment(sketch, a, b)
+    core.add_segment(sketch, b, c)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [a], "value": [0.0, 0.0, 0.0]}
+    )
+    width = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [a, b], "value": 10.0}
+    )
+    double = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [b, c], "value": 20.0}
+    )
+    assert core.set_constraint_name(sketch, width, "Width")
+    assert core.set_constraint_name(sketch, double, "Double")
+    assert core.set_constraint_expression(sketch, double, "Constraints.Width * 2")
+    core.solve(sketch, recompute=True)
+
+    rows = core.constraints_of(sketch)
+    assert rows[double]["value"] == 20.0, rows[double]
+    assert rows[double]["expression"] == "Constraints.Width * 2", rows[double]
+    assert rows[double]["expression_property"] in sketch.PropertiesList
+    assert "Width" in core.constraint_text(rows[width], sketch)
+    assert "Double" in core.constraint_text(rows[double], sketch)
+    assert "(fx)" in core.constraint_text(rows[double], sketch)
+    assert abs(sketch.Constraints.Width.Value - 10.0) < 1e-9
+    assert abs(sketch.evalExpression("Constraints.Width * 2").Value - 20.0) < 1e-9
+    length = (App.Vector(*sketch.Points[c]) - App.Vector(*sketch.Points[b])).Length
+    assert abs(length - 20.0) < 1e-6, length
+
+    # Changing the named source updates the expression row and the geometry.
+    assert core.set_constraint_value(sketch, width, 15.0)
+    core.solve(sketch, recompute=True)
+    rows = core.constraints_of(sketch)
+    assert rows[double]["value"] == 30.0, rows[double]
+    length = (App.Vector(*sketch.Points[c]) - App.Vector(*sketch.Points[b])).Length
+    assert abs(length - 30.0) < 1e-6, length
+
+    # Renaming the source rewrites the expressions that use it.
+    assert core.set_constraint_name(sketch, width, "Base")
+    rows = core.constraints_of(sketch)
+    assert rows[double]["expression"] == "Constraints.Base * 2", rows[double]
+    assert any(
+        path.lstrip(".") == rows[double]["expression_property"]
+        and "Base" in expression
+        for path, expression in sketch.ExpressionEngine
+    ), sketch.ExpressionEngine
+
+    # A self reference, a loop, a wrong unit, a syntax error and a missing name
+    # are all refused without changing the stored expression.
+    for bad in (
+        "Constraints.Double * 2",
+        "30 deg",
+        "2 * * 3",
+        "Constraints.Nope * 2",
+    ):
+        try:
+            core.set_constraint_expression(sketch, double, bad)
+        except ValueError:
+            continue
+        raise AssertionError("accepted bad expression {!r}".format(bad))
+    try:
+        core.set_constraint_expression(sketch, width, "Constraints.Double / 2")
+    except ValueError as error:
+        assert "loop" in str(error).lower(), str(error)
+    else:
+        raise AssertionError("accepted a loop between two constraints")
+    assert core.constraints_of(sketch)[double]["expression"] == "Constraints.Base * 2"
+
+    # A non-valued named constraint has no number to use in an expression.
+    assert core.set_constraint_name(sketch, 0, "Locked")
+    try:
+        core.set_constraint_expression(sketch, double, "Constraints.Locked * 2")
+    except ValueError as error:
+        assert "no value" in str(error).lower(), str(error)
+    else:
+        raise AssertionError("accepted a non-valued constraint in an expression")
+
+    # Clearing and deleting release the hidden expression property.
+    prop = core.constraints_of(sketch)[double]["expression_property"]
+    assert core.clear_constraint_expression(sketch, double)
+    assert prop not in sketch.PropertiesList
+    assert "expression" not in core.constraints_of(sketch)[double]
+    assert core.set_constraint_expression(sketch, double, "Constraints.Base * 2")
+    prop = core.constraints_of(sketch)[double]["expression_property"]
+    assert core.remove_constraint(sketch, double)
+    assert prop not in sketch.PropertiesList
+    try:
+        core.add_constraint(
+            sketch,
+            {"type": "Distance", "refs": [a, b], "value": 1.0, "name": "Base"},
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted a duplicate constraint name")
+    try:
+        core.add_constraint(
+            sketch,
+            {
+                "type": "Lock",
+                "refs": [b],
+                "value": [0.0, 0.0, 0.0],
+                "expression": "1 mm",
+            },
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted an expression on a non-valued constraint")
+    App.closeDocument(document.Name)
+
+
+def test_expressions_follow_spreadsheet_varset_and_other_objects():
+    """Spreadsheet aliases, VarSet properties and other objects handshake."""
+    document = App.newDocument("global_expressions")
+    sketch = core.create(document)
+    a = core.add_point(sketch, (0, 0, 0))
+    b = core.add_point(sketch, (10, 0, 0))
+    c = core.add_point(sketch, (20, 0, 0))
+    core.add_segment(sketch, a, b)
+    core.add_segment(sketch, b, c)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [a], "value": [0.0, 0.0, 0.0]}
+    )
+    width = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [a, b], "value": 10.0}
+    )
+    double = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [b, c], "value": 20.0}
+    )
+    assert core.set_constraint_name(sketch, width, "Width")
+    assert core.set_constraint_name(sketch, double, "Double")
+
+    sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+    sheet.set("A1", "20 mm")
+    sheet.setAlias("A1", "width")
+    report = document.addObject("Spreadsheet::Sheet", "Report")
+    report.set("B1", "=" + sketch.Name + ".Constraints.Width * 2")
+    document.recompute()
+    assert abs(report.get("B1").Value - 20.0) < 1e-9, report.get("B1")
+
+    assert core.set_constraint_expression(sketch, double, "Sheet.width")
+    core.solve(sketch, recompute=True)
+    assert abs(core.constraints_of(sketch)[double]["value"] - 20.0) < 1e-9
+    sheet.set("A1", "35 mm")
+    document.recompute()
+    assert abs(core.constraints_of(sketch)[double]["value"] - 35.0) < 1e-9
+    length = (App.Vector(*sketch.Points[c]) - App.Vector(*sketch.Points[b])).Length
+    assert abs(length - 35.0) < 1e-6, length
+
+    # A spreadsheet cell follows a named constraint of the sketch.
+    assert core.set_constraint_value(sketch, width, 15.0)
+    core.solve(sketch, recompute=True)
+    document.recompute()
+    assert abs(report.get("B1").Value - 30.0) < 1e-9, report.get("B1")
+
+    # An App::VarSet property drives the sketch the same way.
+    variables = document.addObject("App::VarSet", "Vars")
+    variables.addProperty("App::PropertyLength", "width", "Vars", "width")
+    variables.width = 12.0
+    document.recompute()
+    assert core.set_constraint_expression(sketch, double, "Vars.width")
+    core.solve(sketch, recompute=True)
+    assert abs(core.constraints_of(sketch)[double]["value"] - 12.0) < 1e-9
+    variables.width = 18.0
+    document.recompute()
+    assert abs(core.constraints_of(sketch)[double]["value"] - 18.0) < 1e-9
+
+    # Another object can use the named expression-driven constraint.
+    box = document.addObject("Part::Box", "Box")
+    box.setExpression("Length", sketch.Name + ".Constraints.Double * 2")
+    document.recompute()
+    assert abs(box.Length.Value - 36.0) < 1e-6, box.Length
+    variables.width = 25.0
+    document.recompute()
+    assert abs(core.constraints_of(sketch)[double]["value"] - 25.0) < 1e-9
+    assert abs(box.Length.Value - 50.0) < 1e-6, box.Length
+
+    # Names, expressions and the handshake survive a save and reload.
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_global_expressions.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    document.saveAs(path)
+    App.closeDocument(document.Name)
+    reopened = App.openDocument(path)
+    try:
+        reloaded = reopened.getObject("Sketch3D")
+        assert abs(reloaded.Constraints.Width.Value - 15.0) < 1e-9
+        rows = core.constraints_of(reloaded)
+        assert rows[double]["name"] == "Double", rows[double]
+        assert rows[double]["expression"] == "Vars.width", rows[double]
+        assert abs(rows[double]["value"] - 25.0) < 1e-9, rows[double]
+        reloaded_vars = reopened.getObject("Vars")
+        reloaded_vars.width = 40.0
+        reopened.recompute()
+        rows = core.constraints_of(reloaded)
+        assert abs(rows[double]["value"] - 40.0) < 1e-9, rows[double]
+        length = (
+            App.Vector(*reloaded.Points[c]) - App.Vector(*reloaded.Points[b])
+        ).Length
+        assert abs(length - 40.0) < 1e-6, length
+        reloaded_box = reopened.getObject("Box")
+        assert abs(reloaded_box.Length.Value - 80.0) < 1e-6, reloaded_box.Length
+    finally:
+        App.closeDocument(reopened.Name)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_renaming_a_named_constraint_rewrites_external_expressions():
+    """Renaming a named dimension keeps Box, Sheet, VarSet and other sketches."""
+    document = App.newDocument("rename_external_expressions")
+    sketch = core.create(document)
+    sketch.Label = "My Sketch"
+    a = core.add_point(sketch, (0, 0, 0))
+    b = core.add_point(sketch, (10, 0, 0))
+    c = core.add_point(sketch, (20, 0, 0))
+    core.add_segment(sketch, a, b)
+    core.add_segment(sketch, b, c)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [a], "value": [0.0, 0.0, 0.0]}
+    )
+    width = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [a, b], "value": 10.0}
+    )
+    double = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [b, c], "value": 20.0}
+    )
+    assert core.set_constraint_name(sketch, width, "Width")
+    assert core.set_constraint_name(sketch, double, "Double")
+    assert core.set_constraint_expression(sketch, double, "Constraints.Width * 2")
+
+    box = document.addObject("Part::Box", "Box")
+    box.setExpression("Length", sketch.Name + ".Constraints.Width * 2")
+    box2 = document.addObject("Part::Box", "Box2")
+    box2.setExpression(
+        "Length", "<<{}>>.Constraints.Width + 1 mm".format(sketch.Label)
+    )
+    report = document.addObject("Spreadsheet::Sheet", "Report")
+    report.set("B1", "=" + sketch.Name + ".Constraints.Width * 3")
+    variables = document.addObject("App::VarSet", "Vars")
+    variables.addProperty("App::PropertyLength", "total", "Vars", "total")
+    variables.setExpression("total", sketch.Name + ".Constraints.Width * 4")
+
+    other = core.create(document, name="OtherSketch")
+    oa = core.add_point(other, (0, 0, 0))
+    ob = core.add_point(other, (5, 0, 0))
+    core.add_segment(other, oa, ob)
+    core.add_constraint(
+        other, {"type": "Lock", "refs": [oa], "value": [0.0, 0.0, 0.0]}
+    )
+    other_index = core.add_constraint(
+        other, {"type": "Distance", "refs": [oa, ob], "value": 20.0}
+    )
+    assert core.set_constraint_expression(
+        other, other_index, sketch.Name + ".Constraints.Width * 2"
+    )
+    document.recompute()
+    assert abs(box.Length.Value - 20.0) < 1e-6, box.Length
+    assert abs(box2.Length.Value - 11.0) < 1e-6, box2.Length
+    assert abs(report.get("B1").Value - 30.0) < 1e-9, report.get("B1")
+    assert abs(variables.total.Value - 40.0) < 1e-6, variables.total
+    assert abs(core.constraints_of(other)[other_index]["value"] - 20.0) < 1e-9
+
+    # Renaming the source rewrites every external reference, not only the
+    # expressions inside the sketch itself.
+    assert core.set_constraint_name(sketch, width, "Base")
+    document.recompute()
+    assert core.constraints_of(sketch)[double]["expression"] == "Constraints.Base * 2"
+    assert "Base" in dict(box.ExpressionEngine)["Length"], box.ExpressionEngine
+    assert "Base" in dict(box2.ExpressionEngine)["Length"], box2.ExpressionEngine
+    assert "Base" in report.getContents("B1"), report.getContents("B1")
+    assert "Base" in dict(variables.ExpressionEngine)["total"], variables.ExpressionEngine
+    assert (
+        core.constraints_of(other)[other_index]["expression"]
+        == sketch.Name + ".Constraints.Base * 2"
+    ), core.constraints_of(other)[other_index]
+    assert abs(box.Length.Value - 20.0) < 1e-6, box.Length
+    assert abs(box2.Length.Value - 11.0) < 1e-6, box2.Length
+    assert abs(report.get("B1").Value - 30.0) < 1e-9, report.get("B1")
+    assert abs(variables.total.Value - 40.0) < 1e-6, variables.total
+    assert abs(core.constraints_of(other)[other_index]["value"] - 20.0) < 1e-9
+
+    # A name that an expression still uses cannot be cleared.
+    try:
+        core.set_constraint_name(sketch, width, "")
+    except ValueError as error:
+        assert "use it" in str(error).lower(), str(error)
+    else:
+        raise AssertionError("cleared a name that expressions still use")
+    assert core.constraints_of(sketch)[width]["name"] == "Base"
+    assert core.constraints_of(sketch)[double]["expression"] == "Constraints.Base * 2"
+
+    # Renaming again rewrites the label form too.
+    assert core.set_constraint_name(sketch, width, "Size")
+    document.recompute()
+    assert "Size" in dict(box2.ExpressionEngine)["Length"], box2.ExpressionEngine
+    assert "<<{}>>.Constraints.Size".format(sketch.Label) in dict(
+        box2.ExpressionEngine
+    )["Length"]
+    assert abs(box2.Length.Value - 11.0) < 1e-6, box2.Length
+
+    # A name no expression uses can still be cleared.
+    d = core.add_point(sketch, (0, 10, 0))
+    free = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [a, d], "value": 10.0}
+    )
+    assert core.set_constraint_name(sketch, free, "Free")
+    assert core.set_constraint_name(sketch, free, "")
+    assert "name" not in core.constraints_of(sketch)[free]
+    App.closeDocument(document.Name)
+
+
+def test_a_named_expression_survives_deleting_an_unused_point():
+    """Remapping geometry keeps the name, expression and hidden property."""
+    document = App.newDocument("expression_remap")
+    sketch = core.create(document)
+    unused = core.add_point(sketch, (-10, 0, 0))
+    a = core.add_point(sketch, (0, 0, 0))
+    b = core.add_point(sketch, (10, 0, 0))
+    core.add_segment(sketch, a, b)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [a], "value": [0.0, 0.0, 0.0]}
+    )
+    index = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [a, b], "value": 10.0}
+    )
+    assert core.set_constraint_name(sketch, index, "Width")
+    assert core.set_constraint_expression(sketch, index, "2 * 5 mm")
+    prop = core.constraints_of(sketch)[index]["expression_property"]
+    assert core.delete_point(sketch, unused)
+    rows = core.constraints_of(sketch)
+    assert rows[index]["name"] == "Width", rows[index]
+    assert rows[index]["expression"] == "2 * 5 mm", rows[index]
+    assert rows[index]["expression_property"] == prop, rows[index]
+    assert prop in sketch.PropertiesList
+    assert rows[index]["refs"] == [0, 1], rows[index]
+    core.solve(sketch, recompute=True)
+    assert abs(rows[index]["value"] - 10.0) < 1e-9
+    App.closeDocument(document.Name)
+
+
+def test_helix_expressions_follow_sheets_varsets_and_named_constraints():
+    """Pitch and radii accept expressions from the document and the sketch."""
+    document = App.newDocument("helix_expressions")
+    sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+    sheet.set("A1", "20 mm")
+    sheet.setAlias("A1", "pitch")
+    sheet.set("A2", "8 mm")
+    sheet.setAlias("A2", "r0")
+    variables = document.addObject("App::VarSet", "Vars")
+    variables.addProperty("App::PropertyLength", "r1", "Vars", "r1")
+    variables.r1 = 8.0
+    document.recompute()
+
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [first], "value": [0.0, 0.0, 0.0]}
+    )
+    width = core.add_constraint(
+        sketch, {"type": "Distance", "refs": [first, second], "value": 100.0}
+    )
+    assert core.set_constraint_name(sketch, width, "Width")
+
+    # Bad expressions are refused before any helper geometry is added.
+    bad_index, bad_message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 8.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "expressions": {"pitch": "30 deg"},
+        },
+    )
+    assert bad_index is None and "length" in bad_message.lower(), bad_message
+    assert core.helices(sketch) == [] and len(sketch.Points) == 2
+
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 8.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "expressions": {
+                "pitch": "Sheet.pitch",
+                "start_radius": "Sheet.r0",
+                "end_radius": "Vars.r1",
+            },
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["pitch"] - 20.0) < 1e-6, params
+    assert abs(params["start_radius"] - 8.0) < 1e-6, params
+    assert abs(params["end_radius"] - 8.0) < 1e-6, params
+    assert params["expressions"] == {
+        "pitch": "Sheet.pitch",
+        "start_radius": "Sheet.r0",
+        "end_radius": "Vars.r1",
+    }, params
+    entry = core.helices(sketch)[0]
+    props = entry["expression_properties"]
+    assert set(props) == {"pitch", "start_radius", "end_radius"}, props
+    engine = dict(sketch.ExpressionEngine)
+    for field, expression in entry["expressions"].items():
+        assert props[field] in sketch.PropertiesList, props
+        assert engine.get(props[field]) == expression, engine
+
+    # Spreadsheet aliases and VarSet properties drive geometry on recompute.
+    sheet.set("A1", "25 mm")
+    sheet.set("A2", "6 mm")
+    variables.r1 = 12.0
+    document.recompute()
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["pitch"] - 25.0) < 1e-6, params
+    assert abs(params["start_radius"] - 6.0) < 1e-6, params
+    assert abs(params["end_radius"] - 12.0) < 1e-6, params
+    entry = core.helices(sketch)[0]
+    start_offset = App.Vector(*sketch.Points[entry["start_point"]]) - App.Vector(
+        *sketch.Points[first]
+    )
+    end_offset = App.Vector(*sketch.Points[entry["end_point"]]) - App.Vector(
+        *sketch.Points[second]
+    )
+    assert abs(start_offset.Length - 6.0) < 1e-6, start_offset
+    assert abs(end_offset.Length - 12.0) < 1e-6, end_offset
+
+    # A named constraint of the same sketch drives a radius too.
+    assert core.set_helix_expression(
+        sketch, 0, "end_radius", "Constraints.Width / 10"
+    )
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["end_radius"] - 10.0) < 1e-6, params
+    assert core.set_constraint_value(sketch, width, 120.0)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["pitch"] - 25.0) < 1e-6, params
+    assert abs(params["end_radius"] - 12.0) < 1e-6, params
+
+    # Clearing one expression keeps its value and releases its property.
+    pitch_prop = core.helices(sketch)[0]["expression_properties"]["pitch"]
+    assert core.clear_helix_expression(sketch, 0, "pitch")
+    assert pitch_prop not in sketch.PropertiesList
+    entry = core.helices(sketch)[0]
+    assert "pitch" not in entry.get("expressions", {}), entry
+    assert "pitch" not in entry.get("expression_properties", {}), entry
+    assert abs(core.helix_parameters(sketch, 0)["pitch"] - 25.0) < 1e-6
+
+    for field, bad in (
+        ("pitch", "30 deg"),
+        ("pitch", "2 * * 3"),
+        ("pitch", "Sheet.nope"),
+        ("pitch", "0 mm"),
+        ("start_radius", "-1 mm"),
+        ("end_radius", "2000000000 mm"),
+    ):
+        try:
+            core.set_helix_expression(sketch, 0, field, bad)
+        except ValueError:
+            continue
+        raise AssertionError("accepted bad helix expression {!r}".format(bad))
+    assert "pitch" not in core.helices(sketch)[0].get("expressions", {})
+    assert core.helices(sketch)[0]["expressions"]["start_radius"] == "Sheet.r0"
+
+    # Expressions survive save and reload and still follow their sources.
+    path = os.path.join(
+        tempfile.gettempdir(), "sketch3d_helix_expressions.FCStd"
+    )
+    if os.path.exists(path):
+        os.remove(path)
+    document.saveAs(path)
+    App.closeDocument(document.Name)
+    reopened = App.openDocument(path)
+    try:
+        reloaded = reopened.getObject("Sketch3D")
+        entry = core.helices(reloaded)[0]
+        assert entry["expressions"] == {
+            "start_radius": "Sheet.r0",
+            "end_radius": "Constraints.Width / 10",
+        }, entry
+        params = core.helix_parameters(reloaded, 0)
+        assert abs(params["start_radius"] - 6.0) < 1e-6, params
+        assert abs(params["end_radius"] - 12.0) < 1e-6, params
+        reloaded_sheet = reopened.getObject("Sheet")
+        reloaded_sheet.set("A2", "9 mm")
+        reopened.recompute()
+        params = core.helix_parameters(reloaded, 0)
+        assert abs(params["start_radius"] - 9.0) < 1e-4, params
+        width_index = next(
+            index
+            for index, row in enumerate(core.constraints_of(reloaded))
+            if row.get("name") == "Width"
+        )
+        assert core.set_constraint_value(reloaded, width_index, 150.0)
+        core.solve(reloaded, recompute=True)
+        params = core.helix_parameters(reloaded, 0)
+        assert abs(params["end_radius"] - 15.0) < 1e-4, params
+    finally:
+        App.closeDocument(reopened.Name)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_a_helix_radius_expression_waits_for_a_continuous_end():
+    """An end-radius expression stays stored but inactive on Continuous."""
+    document = App.newDocument("helix_continuous_expression")
+    sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+    sheet.set("A1", "15 mm")
+    sheet.setAlias("A1", "r1")
+    document.recompute()
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 0.0,
+            "start_condition": "Free",
+            "end_condition": "Continuous",
+            "expressions": {"end_radius": "Sheet.r1"},
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["end_radius"]) < 1e-6, params
+    entry = core.helices(sketch)[0]
+    prop = entry["expression_properties"]["end_radius"]
+    assert abs(getattr(sketch, prop).Value - 15.0) < 1e-6
+
+    sheet.set("A1", "25 mm")
+    document.recompute()
+    assert abs(core.helix_parameters(sketch, 0)["end_radius"]) < 1e-6
+    assert abs(getattr(sketch, prop).Value - 25.0) < 1e-6
+
+    # Freeing the end activates the stored expression without re-typing it.
+    ok, message = core.update_helix(
+        sketch,
+        0,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 8.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        },
+    )
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["end_radius"] - 25.0) < 1e-4, params
+    assert params["expressions"] == {"end_radius": "Sheet.r1"}, params
+    App.closeDocument(document.Name)
+
+
+def test_a_flat_spiral_follows_sheet_expressions():
+    """Flat spiral pitch and radii update from spreadsheet aliases."""
+    document = App.newDocument("spiral_expressions")
+    sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+    sheet.set("A1", "4 mm")
+    sheet.setAlias("A1", "pitch")
+    sheet.set("A2", "3 mm")
+    sheet.setAlias("A2", "r0")
+    sheet.set("A3", "15 mm")
+    sheet.setAlias("A3", "r1")
+    document.recompute()
+    sketch = core.create(document)
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "spiral",
+            "centre": None,
+            "normal": [0.0, 0.0, 1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 4.0,
+            "start_radius": 3.0,
+            "end_radius": 15.0,
+            "expressions": {
+                "pitch": "Sheet.pitch",
+                "start_radius": "Sheet.r0",
+                "end_radius": "Sheet.r1",
+            },
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["pitch"] - 4.0) < 1e-6, params
+    assert abs(params["start_radius"] - 3.0) < 1e-6, params
+    assert abs(params["end_radius"] - 15.0) < 1e-6, params
+    assert params["expressions"] == {
+        "pitch": "Sheet.pitch",
+        "start_radius": "Sheet.r0",
+        "end_radius": "Sheet.r1",
+    }, params
+
+    sheet.set("A1", "5 mm")
+    sheet.set("A2", "3 mm")
+    sheet.set("A3", "20 mm")
+    document.recompute()
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["pitch"] - 5.0) < 1e-4, params
+    assert abs(params["start_radius"] - 3.0) < 1e-4, params
+    assert abs(params["end_radius"] - 20.0) < 1e-4, params
+    entry = core.helices(sketch)[0]
+    centre = sketch.Points[entry["centre"]]
+    start_offset = App.Vector(*sketch.Points[entry["start_point"]]) - App.Vector(
+        *centre
+    )
+    end_offset = App.Vector(*sketch.Points[entry["end_point"]]) - App.Vector(*centre)
+    assert abs(start_offset.Length - 3.0) < 1e-4, start_offset
+    assert abs(end_offset.Length - 20.0) < 1e-4, end_offset
+    App.closeDocument(document.Name)
+
+
+def test_a_helix_helper_keeps_a_user_distance_constraint():
+    """The clock projection must not reset a radius held by another row."""
+    document = App.newDocument("helix_helper_distance")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    helper = entry["start_point"]
+    row = core.add_constraint(
+        sketch,
+        {"type": "Distance", "refs": [first, helper], "value": 15.0},
+    )
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    distance = (
+        App.Vector(*sketch.Points[helper]) - App.Vector(*sketch.Points[first])
+    ).Length
+    assert abs(distance - 15.0) < 1e-6, distance
+    assert abs(core.constraints_of(sketch)[row]["value"] - 15.0) < 1e-9
+    assert abs(core.helix_parameters(sketch, 0)["start_radius"] - 15.0) < 1e-6
+    App.closeDocument(document.Name)
+
+
+def test_undoing_a_helix_expression_edit_restores_the_previous_state():
+    """Set and clear of a helix expression each undo as one step."""
+    document = App.newDocument("helix_expression_undo")
+    document.UndoMode = 1
+    sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+    sheet.set("A1", "30 mm")
+    sheet.setAlias("A1", "pitch")
+    document.recompute()
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 8.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    core.solve(sketch, recompute=True)
+    document.recompute()
+
+    document.openTransaction("Set helix expression")
+    assert core.set_helix_expression(sketch, 0, "pitch", "Sheet.pitch")
+    document.commitTransaction()
+    core.solve(sketch, recompute=True)
+    assert abs(core.helix_parameters(sketch, 0)["pitch"] - 30.0) < 1e-4
+    prop = core.helices(sketch)[0]["expression_properties"]["pitch"]
+    assert prop in sketch.PropertiesList
+
+    document.undo()
+    document.recompute()
+    entry = core.helices(sketch)[0]
+    assert "expressions" not in entry, entry
+    assert prop not in sketch.PropertiesList, sketch.PropertiesList
+    assert abs(core.helix_parameters(sketch, 0)["pitch"] - 20.0) < 1e-6
+    assert not any(
+        "HelixValue" in str(path) for path, _expression in sketch.ExpressionEngine
+    )
+
+    document.openTransaction("Set helix expression again")
+    assert core.set_helix_expression(sketch, 0, "pitch", "Sheet.pitch")
+    document.commitTransaction()
+    core.solve(sketch, recompute=True)
+    document.openTransaction("Clear helix expression")
+    assert core.clear_helix_expression(sketch, 0, "pitch")
+    document.commitTransaction()
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    assert "expressions" not in entry, entry
+    assert not [
+        name for name in sketch.PropertiesList if name.startswith("HelixValue")
+    ]
+    assert abs(core.helix_parameters(sketch, 0)["pitch"] - 30.0) < 1e-4
+
+    document.undo()
+    document.recompute()
+    entry = core.helices(sketch)[0]
+    assert entry["expressions"] == {"pitch": "Sheet.pitch"}, entry
+    assert entry["expression_properties"]["pitch"] in sketch.PropertiesList
+    assert abs(core.helix_parameters(sketch, 0)["pitch"] - 30.0) < 1e-4
+    App.closeDocument(document.Name)
+
+
+def test_a_path_helix_builds_helpers_shape_and_edges():
+    document = App.newDocument("helix_path")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    entry = core.helices(sketch)[0]
+    assert entry["start_line"] is not None and entry["end_line"] is not None
+    assert core.construction(sketch, "Point")[entry["start_point"]] is True
+    assert core.construction(sketch, "Point")[entry["end_point"]] is True
+    assert core.construction(sketch, "Segment")[entry["start_line"]] is True
+    assert core.construction(sketch, "Segment")[entry["end_line"]] is True
+    rows = core.constraints_of(sketch)
+    assert [row["type"] for row in rows] == ["ClockAngle", "ClockAngle"], rows
+    assert rows[0]["value"] == 0.0 and rows[1]["value"] == 0.0, rows
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    assert sketch.Shape.ShapeType == "Compound", sketch.Shape.ShapeType
+    types = [edge.Curve.TypeId for edge in sketch.Shape.Edges]
+    assert types == ["Part::GeomLine", "Part::GeomBSplineCurve"], types
+    assert sketch.Proxy.getSubObjects(sketch) == (
+        "Edge1",
+        "Edge2",
+        "Vertex1",
+        "Vertex2",
+    ), sketch.Proxy.getSubObjects(sketch)
+    assert core.helix_edge_name(sketch, 0) == "Edge2"
+    assert core.helix_of_edge(sketch, 1) == 0
+    assert sketch.getSubObject("Edge2").Curve.TypeId == "Part::GeomBSplineCurve"
+
+    sketch.SingleWire = True
+    sketch.recompute()
+    assert sketch.Shape.ShapeType == "Compound", sketch.Shape.ShapeType
+    assert "helix" in str(sketch.SingleWireStatus).lower(), sketch.SingleWireStatus
+    assert abs(float(sketch.SingleWireLength)) < 1e-9, sketch.SingleWireLength
+    sketch.SingleWire = False
+    sketch.recompute()
+
+    core.set_construction(sketch, "Helix", 0, True)
+    sketch.recompute()
+    assert [edge.Curve.TypeId for edge in sketch.Shape.Edges] == ["Part::GeomLine"]
+    assert core.helix_edge_name(sketch, 0) is None
+    core.set_construction(sketch, "Helix", 0, False)
+    sketch.recompute()
+    assert core.helix_edge_name(sketch, 0) == "Edge2"
+    App.closeDocument(document.Name)
+
+
+def test_a_flat_spiral_uses_a_point_or_the_origin():
+    document = App.newDocument("helix_spiral")
+    sketch = core.create(document)
+    centre = core.add_point(sketch, (10, 20, 30))
+    index, message = core.add_helix(
+        sketch,
+        {
+            "kind": "spiral",
+            "centre": centre,
+            "normal": [0.0, 0.0, 1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 25.0,
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    entry = core.helices(sketch)[0]
+    assert entry["centre"] == centre and entry["centre_owned"] is False
+    assert entry["start_line"] is not None and entry["end_line"] is not None
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    assert [edge.Curve.TypeId for edge in sketch.Shape.Edges] == [
+        "Part::GeomBSplineCurve"
+    ]
+    params = core.helix_parameters(sketch, 0)
+    assert params["kind"] == "spiral", params
+    assert abs(params["pitch"] - 5.0) < 1e-6, params
+    assert abs(params["start_radius"] - 5.0) < 1e-6, params
+    assert abs(params["end_radius"] - 25.0) < 1e-6, params
+
+    origin_sketch = core.create(document, name="SpiralOrigin")
+    index, message = core.add_helix(
+        origin_sketch,
+        {
+            "kind": "spiral",
+            "centre": None,
+            "normal": [0.0, 0.0, 1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Left",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 25.0,
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    origin_entry = core.helices(origin_sketch)[0]
+    assert origin_entry["centre_owned"] is True
+    assert origin_entry["centre"] is not None
+    core.solve(origin_sketch, recompute=True)
+    assert origin_sketch.SolvedOK, origin_sketch.SolverMessage
+    core.delete_helix(origin_sketch, 0)
+    assert core.helices(origin_sketch) == []
+    assert len(origin_sketch.Points) == 0 and core.segments(origin_sketch) == []
+    assert core.constraints_of(origin_sketch) == []
+
+    clock_sketch = core.create(document, name="SpiralClock")
+    index, message = core.add_helix(
+        clock_sketch,
+        {
+            "kind": "spiral",
+            "centre": None,
+            "normal": [0.0, 0.0, -1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 10.0,
+            "start_clock": 90.0,
+        },
+    )
+    assert index == 0 and message == "", (index, message)
+    clock_entry = core.helices(clock_sketch)[0]
+    start_helper = tuple(clock_sketch.Points[clock_entry["start_point"]])
+    assert abs(start_helper[0] - 5.0) < 1e-6, start_helper
+    assert abs(start_helper[1]) < 1e-6, start_helper
+    core.solve(clock_sketch, recompute=True)
+    assert clock_sketch.SolvedOK, clock_sketch.SolverMessage
+    assert abs(core.helix_parameters(clock_sketch, 0)["start_clock"] - 90.0) < 1e-6
+
+    core.delete_helix(sketch, 0)
+    assert core.helices(sketch) == []
+    assert len(sketch.Points) == 1, [tuple(p) for p in sketch.Points]
+    assert tuple(sketch.Points[0]) == (10.0, 20.0, 30.0)
+    assert core.segments(sketch) == [] and core.constraints_of(sketch) == []
+    App.closeDocument(document.Name)
+
+
+def test_helix_clock_angle_changes_pitch_and_keeps_radius():
+    document = App.newDocument("helix_clock")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    line = entry["start_line"]
+    helper = entry["start_point"]
+    row = core.find_clock_constraint(sketch, line)
+    assert row is not None
+    assert core.set_constraint_value(sketch, row, 90.0)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["start_clock"] - 90.0) < 1e-6, params
+    assert abs(params["start_radius"] - 10.0) < 1e-6, params
+    assert abs(params["pitch"] - 100.0 / 5.75) < 1e-3, params
+    assert core.set_constraint_value(sketch, row, 180.0)
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["start_clock"] - 180.0) < 1e-6, params
+    assert abs(params["start_radius"] - 10.0) < 1e-6, params
+    assert abs(params["pitch"] - 100.0 / 5.5) < 1e-3, params
+    helper_position = tuple(sketch.Points[helper])
+    assert abs(math.hypot(helper_position[1], helper_position[2]) - 10.0) < 1e-6
+    text = core.constraint_text(core.constraints_of(sketch)[row], sketch)
+    assert "ClockAngle" in text and "180" in text, text
+    App.closeDocument(document.Name)
+
+
+def test_helix_edit_updates_conditions_and_repicks_source():
+    document = App.newDocument("helix_edit")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    first_segment = core.add_segment(sketch, first, second)
+    third = core.add_point(sketch, (0, 50, 0))
+    fourth = core.add_point(sketch, (0, 150, 0))
+    second_segment = core.add_segment(sketch, third, fourth)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", first_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    spec = {
+        "kind": "path",
+        "path": [["Segment", first_segment, False]],
+        "hand": "Left",
+        "pitch": 25.0,
+        "pitch_mode": "Minimum",
+        "start_radius": 5.0,
+        "end_radius": 0.0,
+        "start_condition": "Parallel",
+        "end_condition": "Continuous",
+        "start_clock": 0.0,
+    }
+    ok, message = core.update_helix(sketch, 0, spec)
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    params = core.helix_parameters(sketch, 0)
+    assert params["hand"] == "Left", params
+    assert params["start_condition"] == "Parallel", params
+    assert params["end_condition"] == "Continuous", params
+    assert abs(params["start_radius"] - 5.0) < 1e-6, params
+    assert abs(params["end_radius"]) < 1e-6, params
+    entry = core.helices(sketch)[0]
+    assert entry["end_line"] is None
+    assert any(
+        row.get("type") == "Coincident"
+        and set(row.get("refs") or []) == {entry["end_point"], second}
+        for row in core.constraints_of(sketch)
+    ), core.constraints_of(sketch)
+
+    spec["end_radius"] = 8.0
+    spec["end_condition"] = "Free"
+    ok, message = core.update_helix(sketch, 0, spec)
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["end_radius"] - 8.0) < 1e-6, params
+    entry = core.helices(sketch)[0]
+    assert entry["end_line"] is not None
+
+    spec["path"] = [["Segment", second_segment, False]]
+    ok, message = core.update_helix(sketch, 0, spec)
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    entry = core.helices(sketch)[0]
+    assert entry["path"] == [["Segment", second_segment, False]], entry
+    assert len(sketch.Points) == 6, len(sketch.Points)
+    start_helper = tuple(sketch.Points[entry["start_point"]])
+    end_helper = tuple(sketch.Points[entry["end_point"]])
+    assert abs(start_helper[1] - 50.0) < 1e-6, start_helper
+    assert abs(start_helper[2] - 5.0) < 1e-6, start_helper
+    assert abs(end_helper[1] - 150.0) < 1e-6, end_helper
+    App.closeDocument(document.Name)
+
+
+def test_deleting_a_helix_cleans_helpers_but_keeps_unrelated_geometry():
+    document = App.newDocument("helix_delete")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    entry = core.helices(sketch)[0]
+    start_point = entry["start_point"]
+    other = core.add_point(sketch, (50, 50, 50))
+    core.add_segment(sketch, start_point, other)
+    core.delete_helix(sketch, 0)
+    assert core.helices(sketch) == []
+    assert len(sketch.Points) == 4, [tuple(p) for p in sketch.Points]
+    assert core.segments(sketch) == [(0, 1), (2, 3)], core.segments(sketch)
+    assert core.constraints_of(sketch) == []
+
+    dropped = core.create(document, name="HelixDropPath")
+    a = core.add_point(dropped, (0, 0, 0))
+    b = core.add_point(dropped, (100, 0, 0))
+    path_segment = core.add_segment(dropped, a, b)
+    core.add_helix(
+        dropped,
+        {
+            "kind": "path",
+            "path": [["Segment", path_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.delete_segment(dropped, path_segment)
+    assert core.helices(dropped) == []
+    assert len(dropped.Points) == 2 and core.segments(dropped) == [(0, 1)]
+    assert core.constraints_of(dropped) == []
+
+    helper_drop = core.create(document, name="HelixDropHelper")
+    c = core.add_point(helper_drop, (0, 0, 0))
+    d = core.add_point(helper_drop, (100, 0, 0))
+    helper_segment = core.add_segment(helper_drop, c, d)
+    core.add_helix(
+        helper_drop,
+        {
+            "kind": "path",
+            "path": [["Segment", helper_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    helper_entry = core.helices(helper_drop)[0]
+    core.delete_point(helper_drop, helper_entry["start_point"])
+    assert core.helices(helper_drop) == []
+    assert len(helper_drop.Points) == 2 and core.segments(helper_drop) == [(0, 1)]
+    assert core.constraints_of(helper_drop) == []
+    App.closeDocument(document.Name)
+
+
+def test_deleting_a_helix_with_other_geometry_keeps_indices():
+    document = App.newDocument("helix_combined_delete")
+    sketch = core.create(document)
+    unused = core.add_point(sketch, (-10, 0, 0))
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    path_segment = core.add_segment(sketch, first, second)
+    left = core.add_point(sketch, (0, 50, 0))
+    right = core.add_point(sketch, (40, 50, 0))
+    other_segment = core.add_segment(sketch, left, right)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", path_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    removed = core.delete_elements(
+        sketch,
+        point_indices=[unused],
+        segment_indices=[other_segment],
+        helix_indices=[0],
+    )
+    assert removed >= 4, removed
+    assert core.helices(sketch) == []
+    assert len(sketch.Points) == 2, [tuple(p) for p in sketch.Points]
+    assert core.segments(sketch) == [(0, 1)], core.segments(sketch)
+    assert core.constraints_of(sketch) == []
+
+    pair = core.create(document, name="HelixCombinedTwo")
+    a = core.add_point(pair, (0, 0, 0))
+    b = core.add_point(pair, (100, 0, 0))
+    first_path = core.add_segment(pair, a, b)
+    c = core.add_point(pair, (0, 50, 0))
+    d = core.add_point(pair, (100, 50, 0))
+    second_path = core.add_segment(pair, c, d)
+    for path_segment in (first_path, second_path):
+        core.add_helix(
+            pair,
+            {
+                "kind": "path",
+                "path": [["Segment", path_segment, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+    extra_left = core.add_point(pair, (0, -50, 0))
+    extra_right = core.add_point(pair, (20, -50, 0))
+    extra = core.add_segment(pair, extra_left, extra_right)
+    assert len(core.helices(pair)) == 2
+    assert len(core.constraints_of(pair)) == 4
+    core.delete_elements(pair, segment_indices=[extra], helix_indices=[0, 1])
+    assert core.helices(pair) == []
+    assert len(pair.Points) == 4, [tuple(p) for p in pair.Points]
+    assert core.segments(pair) == [(0, 1), (2, 3)], core.segments(pair)
+    assert core.constraints_of(pair) == []
+    App.closeDocument(document.Name)
+
+
+def test_helix_repick_keeps_helper_points_used_by_other_geometry():
+    document = App.newDocument("helix_repick_shared")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    first_segment = core.add_segment(sketch, first, second)
+    third = core.add_point(sketch, (0, 50, 0))
+    fourth = core.add_point(sketch, (0, 150, 0))
+    second_segment = core.add_segment(sketch, third, fourth)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", first_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    old_end = entry["end_point"]
+    other = core.add_point(sketch, (50, 50, 50))
+    core.add_segment(sketch, old_end, other)
+    old_end_position = tuple(sketch.Points[old_end])
+    ok, message = core.update_helix(
+        sketch,
+        0,
+        {
+            "kind": "path",
+            "path": [["Segment", second_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    entry = core.helices(sketch)[0]
+    assert entry["path"] == [["Segment", second_segment, False]], entry
+    positions = [tuple(point) for point in sketch.Points]
+    assert len(positions) == 8, positions
+    assert old_end_position in positions, (old_end_position, positions)
+    assert any(
+        {positions[a], positions[b]} == {old_end_position, (50.0, 50.0, 50.0)}
+        for a, b in core.segments(sketch)
+    ), core.segments(sketch)
+    App.closeDocument(document.Name)
+
+
+def test_a_failed_solve_keeps_clock_helpers_where_they_were():
+    document = App.newDocument("helix_clock_rollback")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    helper = entry["start_point"]
+    before = tuple(sketch.Points[helper])
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [first], "value": [0.0, 0.0, 0.0]}
+    )
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [second], "value": [100.0, 0.0, 0.0]}
+    )
+    core.add_constraint(
+        sketch, {"type": "Lock", "refs": [helper], "value": list(before)}
+    )
+    line = entry["start_line"]
+    row = core.find_clock_constraint(sketch, line)
+    assert core.set_constraint_value(sketch, row, 90.0)
+    report = core.solve(sketch, recompute=True)
+    assert report["ok"] is False, report
+    after = tuple(sketch.Points[helper])
+    assert all(abs(a - b) < 1e-9 for a, b in zip(before, after)), (before, after)
+    App.closeDocument(document.Name)
+
+
+def test_deleting_a_zero_radius_helix_drops_its_automatic_coincident():
+    document = App.newDocument("helix_zero_delete")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 0.0,
+            "end_radius": 10.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    entry = core.helices(sketch)[0]
+    start_helper = entry["start_point"]
+    other = core.add_point(sketch, (50, 50, 50))
+    core.add_segment(sketch, start_helper, other)
+    assert any(
+        row.get("type") == "Coincident" and row.get("helix_auto")
+        for row in core.constraints_of(sketch)
+    )
+    core.delete_helix(sketch, 0)
+    assert core.helices(sketch) == []
+    assert not any(
+        row.get("type") == "Coincident" for row in core.constraints_of(sketch)
+    ), core.constraints_of(sketch)
+    # The helper point survives because the extra segment uses it.
+    positions = [tuple(point) for point in sketch.Points]
+    assert any(
+        {
+            tuple(positions[a]),
+            tuple(positions[b]),
+        }
+        == {tuple(positions[start_helper]), (50.0, 50.0, 50.0)}
+        for a, b in core.segments(sketch)
+    ), core.segments(sketch)
+    App.closeDocument(document.Name)
+
+
+def test_repicking_a_spiral_into_the_opposite_view_updates_its_clock_frame():
+    document = App.newDocument("helix_spiral_repick_opposite")
+    sketch = core.create(document)
+    centre = core.add_point(sketch, (0, 0, 0))
+    core.add_helix(
+        sketch,
+        {
+            "kind": "spiral",
+            "centre": centre,
+            "normal": [0.0, 0.0, 1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 10.0,
+            "start_clock": 90.0,
+        },
+    )
+    core.solve(sketch, recompute=True)
+    ok, message = core.update_helix(
+        sketch,
+        0,
+        {
+            "kind": "spiral",
+            "centre": centre,
+            "normal": [0.0, 0.0, -1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 10.0,
+            "start_clock": 90.0,
+        },
+    )
+    assert ok, message
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    entry = core.helices(sketch)[0]
+    assert entry["normal"] == [0.0, 0.0, -1.0], entry
+    rows = [
+        row for row in core.constraints_of(sketch) if row.get("type") == "ClockAngle"
+    ]
+    assert rows and all(row.get("normal") == [0.0, 0.0, -1.0] for row in rows), rows
+    params = core.helix_parameters(sketch, 0)
+    assert abs(params["start_clock"] - 90.0) < 1e-6, params
+    start_helper = tuple(sketch.Points[entry["start_point"]])
+    assert abs(start_helper[0] - 5.0) < 1e-6, start_helper
+    assert abs(start_helper[1]) < 1e-6, start_helper
+    App.closeDocument(document.Name)
+
+
+def test_helix_remaps_when_earlier_geometry_is_deleted():
+    document = App.newDocument("helix_remap")
+    sketch = core.create(document)
+    unused = core.add_point(sketch, (-10, 0, 0))
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    entry = core.helices(sketch)[0]
+    old_start = entry["start_point"]
+    old_line = entry["start_line"]
+    core.delete_point(sketch, unused)
+    entry = core.helices(sketch)[0]
+    assert entry["path"] == [["Segment", 0, False]], entry
+    assert entry["start_point"] == old_start - 1, entry
+    assert entry["start_line"] == old_line, entry
+    assert core.find_clock_constraint(sketch, entry["start_line"]) is not None
+    assert core.radial_clock_info(sketch, entry["start_line"]) == (0, "start")
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+
+    shifted = core.create(document, name="HelixRemapSegment")
+    a = core.add_point(shifted, (0, 0, 0))
+    b = core.add_point(shifted, (10, 0, 0))
+    c = core.add_point(shifted, (20, 0, 0))
+    d = core.add_point(shifted, (120, 0, 0))
+    first_segment = core.add_segment(shifted, a, b)
+    second_segment = core.add_segment(shifted, c, d)
+    core.add_helix(
+        shifted,
+        {
+            "kind": "path",
+            "path": [["Segment", second_segment, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+        },
+    )
+    entry = core.helices(shifted)[0]
+    old_line = entry["start_line"]
+    core.delete_segment(shifted, first_segment)
+    entry = core.helices(shifted)[0]
+    assert entry["path"] == [["Segment", 0, False]], entry
+    assert entry["start_line"] == old_line - 1, entry
+    assert core.find_clock_constraint(shifted, entry["start_line"]) is not None
+    core.solve(shifted, recompute=True)
+    assert shifted.SolvedOK, shifted.SolverMessage
+    App.closeDocument(document.Name)
+
+
+def test_helix_validation_errors_and_radius_warning():
+    document = App.newDocument("helix_validation")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    base = {
+        "kind": "path",
+        "path": [["Segment", segment, False]],
+        "hand": "Right",
+        "pitch": 20.0,
+        "start_radius": 10.0,
+        "end_radius": 10.0,
+    }
+    for changes, fragment in (
+        ({"pitch": 0.0}, "pitch"),
+        ({"start_radius": 0.0, "end_radius": 0.0}, "both be zero"),
+        ({"kind": "spiral", "centre": None, "normal": [0, 0, 1], "reference": [0, 1, 0], "start_radius": 5.0, "end_radius": 5.0}, "different"),
+        ({"pitch": 0.1}, "more than 200 turns"),
+    ):
+        spec = dict(base)
+        spec.update(changes)
+        index, message = core.add_helix(sketch, spec)
+        assert index is None and fragment in message.lower(), (changes, message)
+        ok, curve, message = core.preview_helix(sketch, spec)
+        assert not ok and curve is None and fragment in message.lower(), (changes, message)
+    assert core.helices(sketch) == []
+
+    arc_sketch = core.create(document, name="HelixArcWarning")
+    a = core.add_point(arc_sketch, (0, 0, 0))
+    m = core.add_point(arc_sketch, (50, 50, 0))
+    b = core.add_point(arc_sketch, (100, 0, 0))
+    arc = core.add_arc(arc_sketch, a, m, b)
+    ok, curve, message = core.preview_helix(
+        arc_sketch,
+        {
+            "kind": "path",
+            "path": [["Arc", arc, False]],
+            "hand": "Right",
+            "pitch": 20.0,
+            "start_radius": 60.0,
+            "end_radius": 5.0,
+        },
+    )
+    assert ok and curve, message
+    assert "bend radius" in message.lower(), message
+    App.closeDocument(document.Name)
+
+
+def test_closed_square_helix_rejects_over_limit_and_caps_accepted():
+    document = App.newDocument("closed_helix_pole_cap")
+    try:
+        def square_sketch(name):
+            sketch = core.create(document, name=name)
+            for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)):
+                core.add_point(sketch, point)
+            for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+                core.add_segment(sketch, first, second)
+            core.solve(sketch, recompute=True)
+            refs = helix.order_path_refs(
+                [tuple(float(c) for c in point) for point in sketch.Points],
+                core.segments(sketch),
+                core.arcs(sketch),
+                [0, 1, 2, 3],
+                [],
+            )
+            return sketch, refs
+
+        over, over_refs = square_sketch("OverLimitSquare")
+        spec = {
+            "kind": "path",
+            "path": over_refs,
+            "closed": True,
+            "hand": "Right",
+            "pitch": 2.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        }
+        index, message = core.add_helix(over, spec)
+        assert index is None and "split the path into multiple sections" in message.lower(), (
+            index,
+            message,
+        )
+        assert core.helices(over) == [] and len(over.Shape.Edges) == 4
+
+        capped, capped_refs = square_sketch("CappedSquare")
+        spec["path"] = capped_refs
+        spec["pitch"] = 10.0
+        index, message = core.add_helix(capped, spec)
+        assert index == 0, message
+        core.solve(capped, recompute=True)
+        assert capped.SolvedOK, capped.SolverMessage
+        helix_edges = [
+            edge
+            for edge in capped.Shape.Edges
+            if edge.Curve.TypeId == "Part::GeomBSplineCurve"
+        ]
+        assert len(helix_edges) == 1, [
+            edge.Curve.TypeId for edge in capped.Shape.Edges
+        ]
+        assert len(core.usable_helices(capped)) == len(helix_edges)
+        assert helix_edges[0].Curve.isPeriodic()
+        assert helix_edges[0].Curve.NbPoles <= helix.MAX_CLOSED_HELIX_POLES
+        assert core.helix_edge_name(capped, 0) == "Edge5"
+        assert capped.getSubObject("Edge5") is not None
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_a_helix_survives_a_save_and_a_reload():
+    document = App.newDocument("helix_roundtrip")
+    sketch = core.create(document)
+    first = core.add_point(sketch, (0, 0, 0))
+    second = core.add_point(sketch, (100, 0, 0))
+    segment = core.add_segment(sketch, first, second)
+    core.add_helix(
+        sketch,
+        {
+            "kind": "path",
+            "path": [["Segment", segment, False]],
+            "hand": "Left",
+            "pitch": 20.0,
+            "pitch_mode": "Maximum",
+            "start_radius": 10.0,
+            "end_radius": 5.0,
+            "start_condition": "Parallel",
+            "end_condition": "Free",
+        },
+    )
+    core.solve(sketch, recompute=True)
+    assert sketch.SolvedOK, sketch.SolverMessage
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_helix.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    document.saveAs(path)
+    App.closeDocument(document.Name)
+
+    reopened = App.openDocument(path)
+    restored = reopened.getObject("Sketch3D")
+    assert restored is not None
+    entries = core.helices(restored)
+    assert len(entries) == 1, entries
+    assert entries[0]["kind"] == "path" and entries[0]["hand"] == "Left", entries[0]
+    assert entries[0]["pitch_mode"] == "Maximum", entries[0]
+    assert entries[0]["start_condition"] == "Parallel", entries[0]
+    assert [row["type"] for row in core.constraints_of(restored)] == [
+        "ClockAngle",
+        "ClockAngle",
+    ]
+    assert [edge.Curve.TypeId for edge in restored.Shape.Edges] == [
+        "Part::GeomLine",
+        "Part::GeomBSplineCurve",
+    ]
+    assert core.solve(restored, recompute=True)["ok"]
+    core.delete_helix(restored, 0)
+    assert core.helices(restored) == []
+    assert len(restored.Points) == 2 and core.segments(restored) == [(0, 1)]
+    assert core.constraints_of(restored) == []
+    App.closeDocument(reopened.Name)
+    os.remove(path)
+
+
+def test_element_chain_selects_contiguous_elements_and_stops_at_forks():
+    """A chain follows joined ends and stops at a fork."""
+    document = App.newDocument("element_chain")
+    try:
+        sketch = core.create(document)
+        for point in (
+            (0, 0, 0),
+            (10, 0, 0),
+            (15, 5, 0),
+            (10, 10, 0),
+            (0, 10, 0),
+            (50, 0, 0),
+            (60, 0, 0),
+            (100, 0, 0),
+            (110, 0, 0),
+            (105, 10, 0),
+            (0, 100, 0),
+            (10, 100, 0),
+            (10, 100, 0),
+            (20, 100, 0),
+            (20, 100, 0),
+            (30, 100, 0),
+            (0, 200, 0),
+            (10, 200, 0),
+            (20, 210, 0),
+            (20, 190, 0),
+            (0, 250, 0),
+            (10, 250, 0),
+            (10, 260, 0),
+            (20, 260, 0),
+            (300, 0, 0),
+            (310, 0, 0),
+        ):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_arc(sketch, 1, 2, 3)
+        core.add_segment(sketch, 3, 4)
+        core.add_segment(sketch, 5, 6)
+        core.add_segment(sketch, 7, 8)
+        core.add_segment(sketch, 8, 9)
+        core.add_segment(sketch, 9, 7)
+        core.add_segment(sketch, 10, 11)
+        core.add_segment(sketch, 12, 13)
+        core.add_segment(sketch, 14, 15)
+        core.add_constraint(sketch, {"type": "Coincident", "refs": [11, 12]})
+        core.add_constraint(sketch, {"type": "Coincident", "refs": [13, 14]})
+        core.add_segment(sketch, 16, 17)
+        core.add_segment(sketch, 17, 18)
+        core.add_segment(sketch, 17, 19)
+        core.add_segment(sketch, 20, 21)
+        core.add_segment(sketch, 21, 22)
+        core.add_segment(sketch, 22, 20)
+        core.add_segment(sketch, 21, 23)
+        core.add_circle(sketch, 24, 25, (0, 0, 1))
+
+        # An open chain of segments and an arc is one chain from any member.
+        open_chain = {"segments": [0, 1], "arcs": [0]}
+        for kind, index in (("Segment", 0), ("Arc", 0), ("Segment", 1)):
+            assert core.element_chain(sketch, kind, index) == (open_chain, None)
+        # Disconnected geometry is not part of the chain.
+        assert core.element_chain(sketch, "Segment", 2) == (
+            {"segments": [2], "arcs": []},
+            None,
+        )
+        # A closed loop is a chain with no fork.
+        assert core.element_chain(sketch, "Segment", 4) == (
+            {"segments": [3, 4, 5], "arcs": []},
+            None,
+        )
+        # Coincident-tied ends join separate points into one chain.
+        assert core.element_chain(sketch, "Segment", 7) == (
+            {"segments": [6, 7, 8], "arcs": []},
+            None,
+        )
+        # Three segment ends at one point are a fork: a chain stops there, so
+        # each spoke is its own single-element chain.
+        for index in (9, 10, 11):
+            chain, reason = core.element_chain(sketch, "Segment", index)
+            assert chain == {"segments": [index], "arcs": []}, (chain, reason)
+            assert reason is None, reason
+        # A loop with a tail forks at the point where the tail meets it: the
+        # loop stays one chain and the tail is a separate chain.
+        assert core.element_chain(sketch, "Segment", 12) == (
+            {"segments": [12, 13, 14], "arcs": []},
+            None,
+        )
+        assert core.element_chain(sketch, "Segment", 15) == (
+            {"segments": [15], "arcs": []},
+            None,
+        )
+        # A fork in another piece does not block this chain.
+        assert core.element_chain(sketch, "Segment", 0) == (open_chain, None)
+        # Only segments and arcs can form a chain.
+        chain, reason = core.element_chain(sketch, "Circle", 0)
+        assert chain is None and "segments and arcs" in reason, (chain, reason)
+        chain, reason = core.element_chain(sketch, "Segment", 99)
+        assert chain is None and "no longer exists" in reason, (chain, reason)
+
+        # Two ends tied to the origin meet there; a third makes a fork.
+        origin_sketch = core.create(document, name="OriginChain")
+        first = core.add_point(origin_sketch, (0, 0, 0))
+        first_end = core.add_point(origin_sketch, (10, 0, 0))
+        second = core.add_point(origin_sketch, (0, 0, 0))
+        second_end = core.add_point(origin_sketch, (5, 5, 0))
+        core.add_segment(origin_sketch, first, first_end)
+        core.add_segment(origin_sketch, second, second_end)
+        core.add_constraint(
+            origin_sketch, {"type": "Coincident", "refs": [first, core.ORIGIN]}
+        )
+        core.add_constraint(
+            origin_sketch, {"type": "Coincident", "refs": [second, core.ORIGIN]}
+        )
+        assert core.element_chain(origin_sketch, "Segment", 0) == (
+            {"segments": [0, 1], "arcs": []},
+            None,
+        )
+        third = core.add_point(origin_sketch, (0, 0, 0))
+        third_end = core.add_point(origin_sketch, (-5, 5, 0))
+        core.add_segment(origin_sketch, third, third_end)
+        core.add_constraint(
+            origin_sketch, {"type": "Coincident", "refs": [third, core.ORIGIN]}
+        )
+        # The three branches at the origin are separate chains.
+        for index in (0, 1, 2):
+            chain, reason = core.element_chain(origin_sketch, "Segment", index)
+            assert chain == {"segments": [index], "arcs": []}, (chain, reason)
+            assert reason is None, reason
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_downgrade_options_are_exclusive_and_remove_their_children():
+    """The three Data tab checks are exclusive and clean up their sub objects."""
+    document = App.newDocument("downgrade_options_basic")
+    try:
+        sketch = core.create(document)
+        for point in ((0, 0, 0), (10, 0, 0), (10, 10, 0)):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_segment(sketch, 1, 2)
+        document.recompute()
+
+        for prop in (
+            core.DOWNGRADE_TO_GROUPS,
+            core.DOWNGRADE_TO_CONTIGUOUS,
+            core.DOWNGRADE_TO_COPLANAR,
+        ):
+            assert prop in sketch.PropertiesList, prop
+            assert getattr(sketch, prop) is False, prop
+            assert sketch.getGroupOfProperty(prop) == core.DOWNGRADE_OPTION_GROUP
+        assert core.downgrade_objects(sketch) == []
+
+        # Group mode: the two ungrouped segments and their three points are
+        # separate elements, so each gets its own sub object.
+        sketch.DowngradeToGroups = True
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == [
+            "Ungrouped Point 1",
+            "Ungrouped Point 2",
+            "Ungrouped Point 3",
+            "Ungrouped Segment 1",
+            "Ungrouped Segment 2",
+        ], [child.Label for child in children]
+        assert all(child.Document is document for child in children)
+        point_children = [child for child in children if child.Label.startswith("Ungrouped Point")]
+        segment_children = [child for child in children if child.Label.startswith("Ungrouped Segment")]
+        assert all(len(child.Shape.Edges) == 0 for child in point_children)
+        assert all(len(child.Shape.Vertexes) == 1 for child in point_children)
+        assert [len(child.Shape.Edges) for child in segment_children] == [1, 1]
+
+        # Turning on another option turns the first one off and replaces the
+        # children instead of adding to them.
+        sketch.DowngradeToContiguous = True
+        assert sketch.DowngradeToGroups is False
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == ["Contiguous 1"], [
+            child.Label for child in children
+        ]
+        assert len(children[0].Shape.Edges) == 2
+        assert len([obj for obj in document.Objects if obj.TypeId == "Part::Feature"]) == 1
+
+        sketch.DowngradeToCoplanar = True
+        assert sketch.DowngradeToContiguous is False
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == ["Coplanar 1"], [
+            child.Label for child in children
+        ]
+        assert len(children[0].Shape.Edges) == 2
+
+        # Unchecking the last box returns to the ordinary sketch with no extra
+        # tree objects left behind.
+        sketch.DowngradeToCoplanar = False
+        assert core.downgrade_objects(sketch) == []
+        assert [obj for obj in document.Objects if obj.TypeId == "Part::Feature"] == []
+        assert [child for child in children if child in document.Objects] == []
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_downgrade_to_groups_makes_one_child_per_group_and_per_ungrouped_element():
+    document = App.newDocument("downgrade_groups")
+    try:
+        sketch = core.create(document)
+        for point in ((0, 0, 0), (10, 0, 0), (0, 5, 0), (0, 15, 0)):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_segment(sketch, 2, 3)
+        group_id = core.group_elements(sketch, segments=[0])
+        document.recompute()
+
+        sketch.DowngradeToGroups = True
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == [
+            "Group {}".format(group_id),
+            "Ungrouped Point 3",
+            "Ungrouped Point 4",
+            "Ungrouped Segment 2",
+        ], [child.Label for child in children]
+        by_label = {child.Label: child for child in children}
+        group_child = by_label["Group {}".format(group_id)]
+        assert len(group_child.Shape.Edges) == 1
+        assert abs(group_child.Shape.Length - 10.0) < 1e-6
+        assert len(by_label["Ungrouped Segment 2"].Shape.Edges) == 1
+
+        # Dissolving the group changes the partition on the next recompute.
+        assert core.ungroup_group(sketch, group_id) == 1
+        document.recompute()
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == [
+            "Ungrouped Point 1",
+            "Ungrouped Point 2",
+            "Ungrouped Point 3",
+            "Ungrouped Point 4",
+            "Ungrouped Segment 1",
+            "Ungrouped Segment 2",
+        ], [child.Label for child in children]
+
+        # Construction geometry is not part of the shape and gets no child.
+        helper = core.add_point(sketch, (50, 50, 50))
+        core.set_construction(sketch, "Point", helper, True)
+        document.recompute()
+        assert len(core.downgrade_objects(sketch)) == 6
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_downgrade_to_contiguous_splits_orphans_and_forks():
+    document = App.newDocument("downgrade_contiguous")
+    try:
+        sketch = core.create(document)
+        for point in (
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 10, 0),
+            (30, 0, 0),
+            (35, 0, 0),
+            (0, 20, 0),
+            (10, 20, 0),
+            (-10, 20, 0),
+            (0, 30, 0),
+            (50, 50, 0),
+        ):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_segment(sketch, 1, 2)
+        core.add_circle(sketch, 3, 4, (0, 0, 1))
+        core.add_segment(sketch, 5, 6)
+        core.add_segment(sketch, 5, 7)
+        core.add_segment(sketch, 5, 8)
+        document.recompute()
+
+        sketch.DowngradeToContiguous = True
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == [
+            "Contiguous 1",
+            "Fork 1",
+            "Fork 2",
+            "Fork 3",
+            "Orphan 1",
+            "Orphan 2",
+        ], [child.Label for child in children]
+        by_label = {child.Label: child for child in children}
+        assert len(by_label["Contiguous 1"].Shape.Edges) == 2
+        for name in ("Fork 1", "Fork 2", "Fork 3"):
+            assert len(by_label[name].Shape.Edges) == 1, name
+        assert len(by_label["Orphan 1"].Shape.Edges) == 1
+        assert len(by_label["Orphan 2"].Shape.Edges) == 0
+        assert len(by_label["Orphan 2"].Shape.Vertexes) == 1
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_downgrade_to_coplanar_splits_by_plane_and_keeps_orphans():
+    document = App.newDocument("downgrade_coplanar")
+    try:
+        sketch = core.create(document)
+        for point in (
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 10, 0),
+            (20, 0, 0),
+            (25, 0, 0),
+            (0, 5, 0),
+            (5, 5, 0),
+            (100, 100, 100),
+            (110, 110, 100),
+            (1, 1, 0),
+            (50, 50, 50),
+        ):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_segment(sketch, 1, 2)
+        core.add_circle(sketch, 3, 4, (0, 0, 1))
+        core.add_circle(sketch, 5, 6, (0, 1, 0))
+        core.add_segment(sketch, 7, 8)
+        document.recompute()
+
+        sketch.DowngradeToCoplanar = True
+        children = core.downgrade_objects(sketch)
+        assert [child.Label for child in children] == [
+            "Coplanar 1",
+            "Orphan 1",
+            "Coplanar 2",
+            "Orphan 2",
+        ], [child.Label for child in children]
+        by_label = {child.Label: child for child in children}
+        assert len(by_label["Coplanar 1"].Shape.Edges) == 3
+        assert len(by_label["Orphan 1"].Shape.Edges) == 1
+        assert len(by_label["Coplanar 2"].Shape.Edges) == 1
+        assert len(by_label["Orphan 2"].Shape.Edges) == 0
+        assert len(by_label["Orphan 2"].Shape.Vertexes) == 1
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_downgrade_children_survive_save_and_reload():
+    """The checked option and its child sub objects come back with the file."""
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_downgrade.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    document = App.newDocument("downgrade_roundtrip")
+    try:
+        sketch = core.create(document)
+        for point in ((0, 0, 0), (10, 0, 0), (10, 10, 0)):
+            core.add_point(sketch, point)
+        core.add_segment(sketch, 0, 1)
+        core.add_segment(sketch, 1, 2)
+        sketch.DowngradeToContiguous = True
+        document.recompute()
+        labels = [child.Label for child in core.downgrade_objects(sketch)]
+        assert labels == ["Contiguous 1"], labels
+        document.saveAs(path)
+        App.closeDocument(document.Name)
+
+        reopened = App.openDocument(path)
+        try:
+            restored = reopened.getObject("Sketch3D")
+            assert restored is not None
+            assert restored.DowngradeToContiguous is True
+            assert restored.DowngradeToGroups is False
+            assert restored.DowngradeToCoplanar is False
+            children = core.downgrade_objects(restored)
+            assert [child.Label for child in children] == labels, [
+                child.Label for child in children
+            ]
+            assert len(children[0].Shape.Edges) == 2
+            restored.DowngradeToGroups = True
+            assert restored.DowngradeToContiguous is False
+            groups_children = core.downgrade_objects(restored)
+            assert groups_children, "the restored sketch did not rebuild"
+            assert not any(child in reopened.Objects for child in children)
+        finally:
+            App.closeDocument(reopened.Name)
+    finally:
+        if App.ActiveDocument and App.ActiveDocument.Name == document.Name:
+            App.closeDocument(document.Name)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_closed_path_helix_locks_pitch_and_switches_mode():
+    document = App.newDocument("closed_helix_document")
+    try:
+        sketch = core.create(document)
+        outline = [(0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)]
+        for point in outline:
+            core.add_point(sketch, point)
+        for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, first, second)
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [0, 1, 2, 3],
+            [],
+        )
+        spec = {
+            "kind": "path",
+            "path": refs,
+            "closed": True,
+            "hand": "Right",
+            "pitch": 200.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        }
+        index, message = core.add_helix(sketch, spec)
+        assert index == 0 and "locked" in message.lower(), (index, message)
+        entry = core.helices(sketch)[0]
+        assert entry["closed"] is True, entry
+        assert 0.0 < entry["pitch"] < 200.0, entry
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True, params
+        assert abs(params["pitch"] - entry["pitch"]) < 1e-6, params
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        helix_edges = [
+            edge
+            for edge in sketch.Shape.Edges
+            if edge.Curve.TypeId == "Part::GeomBSplineCurve"
+        ]
+        assert len(helix_edges) == 1
+        assert helix_edges[0].Closed and not helix_edges[0].Curve.isPeriodic()
+        curve = core.helix_curve_points(sketch, 0)
+        assert curve is not None and len(curve) > 20
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+
+        left_spec = dict(spec, hand="Left", pitch=50.0)
+        left_index, left_message = core.add_helix(sketch, left_spec)
+        assert left_index == 1 and "locked" in left_message.lower(), (
+            left_index,
+            left_message,
+        )
+        left_curve = core.helix_curve_points(sketch, 1)
+        assert _point_close(left_curve[0], left_curve[-1], 1e-6)
+        assert entry["pitch"] != core.helices(sketch)[1]["pitch"]
+
+        ok, _message = core.update_helix(
+            sketch, 1, dict(left_spec, closed=False)
+        )
+        assert ok and core.helices(sketch)[1]["closed"] is False
+        ok, message = core.update_helix(sketch, 1, left_spec)
+        assert ok and "locked" in message.lower(), message
+        assert core.helices(sketch)[1]["closed"] is True
+        assert core.helix_parameters(sketch, 1)["closed"] is True
+        assert _point_close(
+            core.helix_curve_points(sketch, 1)[0],
+            core.helix_curve_points(sketch, 1)[-1],
+            1e-6,
+        )
+
+        for bad, expected in (
+            (dict(spec, path=[["Segment", 0, False]]), "circuit"),
+            (dict(spec, start_radius=5.0), "same start and end radius"),
+            (
+                dict(spec, start_condition="Parallel"),
+                "same start and end condition",
+            ),
+            (dict(spec, expressions={"pitch": "50 mm"}), "expressions"),
+        ):
+            bad_index, bad_message = core.add_helix(sketch, bad)
+            assert bad_index is None and expected in bad_message.lower(), (
+                bad_index,
+                bad_message,
+            )
+        assert len(core.helices(sketch)) == 2
+
+        open_index, _open_message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Segment", 0, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "start_radius": 5.0,
+                "end_radius": 5.0,
+            },
+        )
+        assert open_index == 2
+        assert core.helices(sketch)[2]["closed"] is False
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_closed_path_helix_on_a_circuit_of_arcs():
+    document = App.newDocument("closed_helix_arcs")
+    try:
+        sketch = core.create(document)
+        for point in ((50, 0, 0), (0, 50, 0), (-50, 0, 0), (0, -50, 0)):
+            core.add_point(sketch, point)
+        core.add_arc(sketch, 0, 1, 2)
+        core.add_arc(sketch, 2, 3, 0)
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [],
+            [0, 1],
+        )
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": refs,
+                "closed": True,
+                "hand": "Left",
+                "pitch": 20.0,
+                "pitch_mode": "Minimum",
+                "start_radius": 5.0,
+                "end_radius": 5.0,
+                "start_condition": "Parallel",
+                "end_condition": "Parallel",
+            },
+        )
+        assert index == 0, message
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True, params
+        curve = core.helix_curve_points(sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        types = [edge.Curve.TypeId for edge in sketch.Shape.Edges]
+        assert "Part::GeomBSplineCurve" in types, types
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_closed_path_helix_on_a_circle():
+    document = App.newDocument("closed_helix_circle")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (50, 0, 0))
+        circle = core.add_circle(sketch, centre, rim, (0, 0, 1))
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [],
+            [],
+            [circle],
+            core.circles(sketch),
+            core.circle_normals(sketch),
+        )
+        assert refs == [["Circle", circle, False]], refs
+        spec = {
+            "kind": "path",
+            "path": refs,
+            "closed": True,
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 5.0,
+            "end_radius": 5.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+        }
+        index, message = core.add_helix(sketch, spec)
+        assert index == 0 and "locked" in message.lower(), (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        entry = core.helices(sketch)[0]
+        assert entry["closed"] is True and entry["path"] == refs, entry
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True and params["pitch"] < 20.0, params
+        curve = core.helix_curve_points(sketch, 0)
+        assert curve is not None and len(curve) > 20
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        types = [edge.Curve.TypeId for edge in sketch.Shape.Edges]
+        assert "Part::GeomBSplineCurve" in types, types
+        clock_rows = [
+            row
+            for row in core.constraints_of(sketch)
+            if row.get("type") == "ClockAngle"
+        ]
+        assert clock_rows and all(
+            row.get("path_kind") == "Circle" for row in clock_rows
+        ), clock_rows
+
+        row_index = core.find_clock_constraint(sketch, entry["start_line"])
+        assert row_index is not None
+        assert core.set_constraint_value(sketch, row_index, 90.0)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        curve = core.helix_curve_points(sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_clock"] - 90.0) < 1e-6, params
+
+        snapshot = core.copy_elements(sketch, helices=[0])
+        assert len(snapshot.get("circles") or []) == 1, snapshot
+        pasted = core.paste_elements(sketch, snapshot)
+        assert pasted and len(pasted["circles"]) == 1, pasted
+        entries = core.helices(sketch)
+        assert len(entries) == 2, entries
+        assert entries[1]["path"] == [["Circle", pasted["circles"][0], False]]
+        pasted_curve = core.helix_curve_points(sketch, 1)
+        assert pasted_curve is not None
+        assert _point_close(pasted_curve[0], pasted_curve[-1], 1e-6)
+
+        assert core.delete_circle(sketch, 0)
+        remaining = core.helices(sketch)
+        assert len(remaining) == 1, remaining
+        assert remaining[0]["path"] == [["Circle", 0, False]], remaining[0]["path"]
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        remaining_curve = core.helix_curve_points(sketch, 0)
+        assert remaining_curve is not None
+        assert _point_close(remaining_curve[0], remaining_curve[-1], 1e-6)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_open_path_helix_reports_three_pitches_and_free_clocks():
+    document = App.newDocument("helix_three_pitches")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (100, 0, 0))
+        segment = core.add_segment(sketch, first, second)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Segment", segment, False]],
+                "hand": "Right",
+                "pitch": 20.0,
+                "pitch_mode": "Average",
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(sketch, recompute=True)
+        params = core.helix_parameters(sketch, 0)
+        assert set(params["pitch_values"]) == {"Average", "Minimum", "Maximum"}
+        for name in ("Average", "Minimum", "Maximum"):
+            assert abs(params["pitch_values"][name] - 20.0) < 1e-6, params
+        assert params["lock_clocks"] is True
+        assert abs(params["end_clock"]) < 1e-6, params
+
+        entry = core.helices(sketch)[0]
+        spec = {
+            "kind": "path",
+            "path": entry["path"],
+            "hand": "Right",
+            "pitch": 20.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "closed": False,
+            "start_clock": 0.0,
+            "end_clock": 90.0,
+            "lock_clocks": False,
+            "clock_drive": True,
+            "base_turns": 5,
+        }
+        ok, message = core.update_helix(sketch, 0, spec)
+        assert ok, message
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        params = core.helix_parameters(sketch, 0)
+        assert params["lock_clocks"] is False, params
+        assert abs(params["start_clock"]) < 1e-6, params
+        assert abs(params["end_clock"] - 90.0) < 1e-6, params
+        assert abs(params["pitch"] - 100.0 / 5.25) < 1e-4, params
+        for name in ("Average", "Minimum", "Maximum"):
+            assert abs(params["pitch_values"][name] - 100.0 / 5.25) < 1e-4
+        curve = core.helix_curve_points(sketch, 0)
+        assert curve is not None and len(curve) > 20
+
+        # With the clocks free, moving the start clock changes the turn fraction
+        # and the pitch follows.
+        spec["start_clock"] = 30.0
+        ok, message = core.update_helix(sketch, 0, spec)
+        assert ok, message
+        core.solve(sketch, recompute=True)
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_clock"] - 30.0) < 1e-6, params
+        assert abs(params["pitch"] - 100.0 / (5.0 + 1.0 / 6.0)) < 1e-4, params
+
+        # Moving a clock across the 0/360 boundary uses the shortest signed
+        # angle, so the pitch updates by a small nominal amount.
+        spec["start_clock"] = 30.0
+        spec["end_clock"] = 0.0
+        spec["turns"] = 5.0 + 1.0 / 6.0
+        ok, message = core.update_helix(sketch, 0, spec)
+        assert ok, message
+        core.solve(sketch, recompute=True)
+        params = core.helix_parameters(sketch, 0)
+        expected = 100.0 / (5.0 - 1.0 / 12.0)
+        assert abs(params["pitch"] - expected) < 1e-4, params
+        assert abs(params["end_clock"]) < 1e-6, params
+
+        # Locking the clocks and pitch lets the pitch drive the turn count again.
+        spec["end_clock"] = 30.0
+        spec["lock_clocks"] = True
+        spec["pitch"] = 25.0
+        ok, message = core.update_helix(sketch, 0, spec)
+        assert ok, message
+        core.solve(sketch, recompute=True)
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["pitch"] - 25.0) < 1e-4, params
+        assert abs(params["end_clock"] - 30.0) < 1e-4, params
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_closed_helix_accepts_radius_and_clock_expressions():
+    document = App.newDocument("closed_helix_expressions")
+    try:
+        sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+        sheet.set("A1", "6 mm")
+        sheet.setAlias("A1", "r")
+        sheet.set("A2", "45 deg")
+        sheet.setAlias("A2", "a")
+        document.recompute()
+        sketch = core.create(document)
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)):
+            core.add_point(sketch, point)
+        for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, first, second)
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [0, 1, 2, 3],
+            [],
+        )
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 20.0,
+                "pitch_mode": "Average",
+                "start_radius": 6.0,
+                "end_radius": 6.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+                "expressions": {
+                    "start_radius": "Sheet.r",
+                    "start_clock": "Sheet.a",
+                },
+            },
+        )
+        assert index == 0, message
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        entry = core.helices(sketch)[0]
+        props = entry["expression_properties"]
+        assert set(props) == {"start_radius", "start_clock"}, props
+        assert sketch.getTypeIdOfProperty(props["start_radius"]) == (
+            "App::PropertyLength"
+        )
+        assert sketch.getTypeIdOfProperty(props["start_clock"]) == (
+            "App::PropertyAngle"
+        )
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True, params
+        assert abs(params["start_radius"] - 6.0) < 1e-6, params
+        assert abs(params["start_clock"] - 45.0) < 1e-6, params
+        assert params["expressions"] == {
+            "start_radius": "Sheet.r",
+            "start_clock": "Sheet.a",
+        }, params
+        curve = core.helix_curve_points(sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+
+        sheet.set("A1", "8 mm")
+        sheet.set("A2", "90 deg")
+        document.recompute()
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_radius"] - 8.0) < 1e-4, params
+        assert abs(params["start_clock"] - 90.0) < 1e-4, params
+        curve = core.helix_curve_points(sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+
+        # Closed loop pitch fields do not take expressions.
+        bad_index, bad_message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 20.0,
+                "pitch_mode": "Average",
+                "start_radius": 8.0,
+                "end_radius": 8.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+                "expressions": {"pitch": "Sheet.r"},
+            },
+        )
+        assert bad_index is None and "expressions" in bad_message.lower(), (
+            bad_index,
+            bad_message,
+        )
+        assert core.set_helix_expression(sketch, 0, "start_radius", "Sheet.r")
+        core.solve(sketch, recompute=True)
+        assert abs(core.helix_parameters(sketch, 0)["start_radius"] - 8.0) < 1e-4
+        try:
+            core.set_helix_expression(sketch, 0, "pitch", "Sheet.r")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a closed helix pitch expression")
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_step_closed_helix_pitch_returns_neighbour_values():
+    document = App.newDocument("closed_helix_pitch_step")
+    try:
+        sketch = core.create(document)
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)):
+            core.add_point(sketch, point)
+        for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(sketch, first, second)
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [0, 1, 2, 3],
+            [],
+        )
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 80.0,
+                "pitch_mode": "Average",
+                "start_radius": 8.0,
+                "end_radius": 8.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+            },
+        )
+        assert index == 0, message
+        core.solve(sketch, recompute=True)
+        entry = core.helices(sketch)[0]
+        params = core.helix_parameters(sketch, 0)
+        spec = {
+            "kind": "path",
+            "path": entry["path"],
+            "closed": True,
+            "hand": params["hand"],
+            "pitch": params["pitch"],
+            "pitch_mode": "Average",
+            "start_radius": params["start_radius"],
+            "end_radius": params["end_radius"],
+            "start_condition": params["start_condition"],
+            "end_condition": params["end_condition"],
+            "start_clock": params["start_clock"],
+        }
+        current = core.build_helix_candidate(sketch, spec)
+        down = core.step_closed_helix_pitch(sketch, spec, "Average", -1)
+        assert down is not None, current["turns"]
+        assert down["turns"] > current["turns"]
+        assert down["pitch"] < current["pitch_values"]["Average"]
+        assert set(down["pitch_values"]) == {"Average", "Minimum", "Maximum"}
+        up_spec = dict(spec, pitch=down["pitch"])
+        up = core.step_closed_helix_pitch(sketch, up_spec, "Average", 1)
+        assert up is not None
+        assert abs(up["turns"] - current["turns"]) < 1e-6, (up, current)
+        assert up["pitch"] > down["pitch"]
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_turns_are_computed_and_editable_for_spiral_open_and_closed_helices():
+    document = App.newDocument("helix_turns_three_cases")
+    try:
+        # Point spiral: turns are radius span / pitch, and editing turns sets pitch.
+        spiral_sketch = core.create(document, name="SpiralTurns")
+        index, message = core.add_helix(
+            spiral_sketch,
+            {
+                "kind": "spiral",
+                "centre": None,
+                "normal": [0.0, 0.0, 1.0],
+                "reference": [0.0, 1.0, 0.0],
+                "hand": "Right",
+                "pitch": 5.0,
+                "start_radius": 5.0,
+                "end_radius": 25.0,
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(spiral_sketch, recompute=True)
+        params = core.helix_parameters(spiral_sketch, 0)
+        assert abs(params["turns"] - 4.0) < 1e-6, params
+        assert abs(params["pitch"] - 5.0) < 1e-6, params
+        spiral_spec = {
+            "kind": "spiral",
+            "centre": None,
+            "normal": [0.0, 0.0, 1.0],
+            "reference": [0.0, 1.0, 0.0],
+            "hand": "Right",
+            "pitch": 5.0,
+            "start_radius": 5.0,
+            "end_radius": 25.0,
+            "turns": 8.0,
+            "turn_drive": True,
+        }
+        ok, message = core.update_helix(spiral_sketch, 0, spiral_spec)
+        assert ok, message
+        core.solve(spiral_sketch, recompute=True)
+        params = core.helix_parameters(spiral_sketch, 0)
+        assert abs(params["turns"] - 8.0) < 1e-6, params
+        assert abs(params["pitch"] - 2.5) < 1e-6, params
+        spiral_spec["turn_drive"] = False
+        spiral_spec.pop("turns")
+        spiral_spec["pitch"] = 4.0
+        ok, message = core.update_helix(spiral_sketch, 0, spiral_spec)
+        assert ok, message
+        core.solve(spiral_sketch, recompute=True)
+        params = core.helix_parameters(spiral_sketch, 0)
+        assert abs(params["turns"] - 5.0) < 1e-6, params
+
+        # Open path: editing turns sets the active pitch, and pitch sets turns.
+        open_sketch = core.create(document, name="OpenTurns")
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0)):
+            core.add_point(open_sketch, point)
+        core.add_segment(open_sketch, 0, 1)
+        core.add_segment(open_sketch, 1, 2)
+        core.solve(open_sketch, recompute=True)
+        open_spec = {
+            "kind": "path",
+            "path": [["Segment", 0, False], ["Segment", 1, False]],
+            "hand": "Right",
+            "pitch": 40.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "closed": False,
+            "lock_clocks": True,
+        }
+        index, message = core.add_helix(open_sketch, open_spec)
+        assert index == 0 and message == "", (index, message)
+        core.solve(open_sketch, recompute=True)
+        params = core.helix_parameters(open_sketch, 0)
+        assert abs(params["pitch"] - 40.0) < 1e-3, params
+        initial_open_turns = params["turns"]
+        assert 1.0 < initial_open_turns < 10.0, params
+        open_spec["turns"] = 6.0
+        open_spec["turn_drive"] = True
+        ok, message = core.update_helix(open_sketch, 0, open_spec)
+        assert ok, message
+        core.solve(open_sketch, recompute=True)
+        params = core.helix_parameters(open_sketch, 0)
+        assert abs(params["turns"] - 6.0) < 1e-4, params
+        assert abs(params["pitch"] - params["pitch_values"]["Average"]) < 1e-6
+        turn_six_pitch = params["pitch"]
+        open_spec["turn_drive"] = False
+        open_spec.pop("turns")
+        open_spec["pitch"] = 50.0
+        ok, message = core.update_helix(open_sketch, 0, open_spec)
+        assert ok, message
+        core.solve(open_sketch, recompute=True)
+        params = core.helix_parameters(open_sketch, 0)
+        assert abs(params["pitch"] - 50.0) < 1e-3, params
+        assert abs(params["turns"] - 6.0) > 0.1, params
+        assert abs(params["pitch"] - turn_six_pitch) > 1e-3, params
+
+        # Closed loop: editing turns snaps to the nearest allowed closed count.
+        closed_sketch = core.create(document, name="ClosedTurns")
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)):
+            core.add_point(closed_sketch, point)
+        for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(closed_sketch, first, second)
+        core.solve(closed_sketch, recompute=True)
+        closed_spec = {
+            "kind": "path",
+            "path": [
+                ["Segment", 0, False],
+                ["Segment", 1, False],
+                ["Segment", 2, False],
+                ["Segment", 3, False],
+            ],
+            "hand": "Right",
+            "pitch": 80.0,
+            "pitch_mode": "Average",
+            "start_radius": 8.0,
+            "end_radius": 8.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "closed": True,
+            "start_clock": 0.0,
+        }
+        index, message = core.add_helix(closed_sketch, closed_spec)
+        assert index == 0, message
+        core.solve(closed_sketch, recompute=True)
+        params = core.helix_parameters(closed_sketch, 0)
+        assert params["turns"] >= 2.0, params
+        closed_spec["turns"] = 3.3
+        closed_spec["turn_drive"] = True
+        ok, message = core.update_helix(closed_sketch, 0, closed_spec)
+        assert ok, message
+        core.solve(closed_sketch, recompute=True)
+        params = core.helix_parameters(closed_sketch, 0)
+        assert abs(params["turns"] - 3.0) < 1e-4, params
+        assert abs(params["pitch"] - params["pitch_values"]["Average"]) < 1e-6
+        curve = core.helix_curve_points(closed_sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_turns_expressions_drive_spiral_open_and_closed_helices():
+    document = App.newDocument("helix_turns_expressions")
+    document_name = document.Name
+    path = None
+    try:
+        sheet = document.addObject("Spreadsheet::Sheet", "Sheet")
+        sheet.set("A1", "8")
+        sheet.setAlias("A1", "spiral_turns")
+        sheet.set("A2", "6")
+        sheet.setAlias("A2", "open_turns")
+        sheet.set("A3", "4")
+        sheet.setAlias("A3", "closed_turns")
+        sheet.set("A4", "25 mm")
+        sheet.setAlias("A4", "pitch")
+        document.recompute()
+
+        spiral_sketch = core.create(document, name="SpiralTurnsExpr")
+        index, message = core.add_helix(
+            spiral_sketch,
+            {
+                "kind": "spiral",
+                "centre": None,
+                "normal": [0.0, 0.0, 1.0],
+                "reference": [0.0, 1.0, 0.0],
+                "hand": "Right",
+                "pitch": 5.0,
+                "start_radius": 5.0,
+                "end_radius": 25.0,
+                "expressions": {"turns": "Sheet.spiral_turns"},
+            },
+        )
+        assert index == 0 and message == "", (index, message)
+        core.solve(spiral_sketch, recompute=True)
+        entry = core.helices(spiral_sketch)[0]
+        assert entry["expressions"] == {"turns": "Sheet.spiral_turns"}, entry
+        prop = entry["expression_properties"]["turns"]
+        assert spiral_sketch.getTypeIdOfProperty(prop) == "App::PropertyFloat"
+        params = core.helix_parameters(spiral_sketch, 0)
+        assert abs(params["turns"] - 8.0) < 1e-6, params
+        assert abs(params["pitch"] - 2.5) < 1e-6, params
+        sheet.set("A1", "10")
+        document.recompute()
+        params = core.helix_parameters(spiral_sketch, 0)
+        assert abs(params["turns"] - 10.0) < 1e-6, params
+        assert abs(params["pitch"] - 2.0) < 1e-6, params
+        assert core.sync_expressions(spiral_sketch, solve_after=False) is False
+        for bad in ("0.0001", "5 mm"):
+            try:
+                core.set_helix_expression(spiral_sketch, 0, "turns", bad)
+            except ValueError as error:
+                assert str(error), bad
+            else:
+                raise AssertionError(
+                    "accepted bad spiral turns expression {!r}".format(bad)
+                )
+        try:
+            core.evaluate_helix_expression(
+                spiral_sketch,
+                "turns",
+                "0.5",
+                spec={
+                    "kind": "spiral",
+                    "start_radius": 0.0,
+                    "end_radius": 1e9,
+                },
+            )
+        except ValueError as error:
+            assert "1e9" in str(error), error
+        else:
+            raise AssertionError("accepted a spiral pitch above 1e9 mm")
+
+        open_sketch = core.create(document, name="OpenTurnsExpr")
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0)):
+            core.add_point(open_sketch, point)
+        core.add_segment(open_sketch, 0, 1)
+        core.add_segment(open_sketch, 1, 2)
+        core.solve(open_sketch, recompute=True)
+        open_spec = {
+            "kind": "path",
+            "path": [["Segment", 0, False], ["Segment", 1, False]],
+            "hand": "Right",
+            "pitch": 40.0,
+            "pitch_mode": "Average",
+            "start_radius": 10.0,
+            "end_radius": 10.0,
+            "start_condition": "Free",
+            "end_condition": "Free",
+            "closed": False,
+            "expressions": {"turns": "Sheet.open_turns"},
+        }
+        index, message = core.add_helix(open_sketch, open_spec)
+        assert index == 0 and message == "", (index, message)
+        core.solve(open_sketch, recompute=True)
+        entry = core.helices(open_sketch)[0]
+        assert open_sketch.getTypeIdOfProperty(
+            entry["expression_properties"]["turns"]
+        ) == "App::PropertyFloat"
+        params = core.helix_parameters(open_sketch, 0)
+        assert abs(params["turns"] - 6.0) < 1e-5, params
+        assert abs(params["pitch"] - params["pitch_values"]["Average"]) < 1e-6
+        sheet.set("A2", "4")
+        document.recompute()
+        params = core.helix_parameters(open_sketch, 0)
+        assert abs(params["turns"] - 4.0) < 1e-5, params
+        assert core.sync_expressions(open_sketch, solve_after=False) is False
+        for bad in ("5 mm", "0", "0.5", "201"):
+            try:
+                core.set_helix_expression(open_sketch, 0, "turns", bad)
+            except ValueError as error:
+                assert str(error), bad
+            else:
+                raise AssertionError("accepted bad turns expression {!r}".format(bad))
+        try:
+            core.set_helix_expression(open_sketch, 0, "pitch", "Sheet.pitch")
+        except ValueError as error:
+            assert "either pitch or turns" in str(error).lower(), error
+        else:
+            raise AssertionError("accepted pitch and turns expressions together")
+        assert core.evaluate_helix_expression(
+            open_sketch, "turns", "Sheet.pitch / Sheet.pitch"
+        ) == 1.0
+
+        closed_sketch = core.create(document, name="ClosedTurnsExpr")
+        for point in ((0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)):
+            core.add_point(closed_sketch, point)
+        for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            core.add_segment(closed_sketch, first, second)
+        core.solve(closed_sketch, recompute=True)
+        index, message = core.add_helix(
+            closed_sketch,
+            {
+                "kind": "path",
+                "path": [
+                    ["Segment", 0, False],
+                    ["Segment", 1, False],
+                    ["Segment", 2, False],
+                    ["Segment", 3, False],
+                ],
+                "hand": "Right",
+                "pitch": 80.0,
+                "pitch_mode": "Average",
+                "start_radius": 8.0,
+                "end_radius": 8.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+                "closed": True,
+                "start_clock": 0.0,
+                "expressions": {"turns": "Sheet.closed_turns"},
+            },
+        )
+        assert index == 0, message
+        core.solve(closed_sketch, recompute=True)
+        entry = core.helices(closed_sketch)[0]
+        assert closed_sketch.getTypeIdOfProperty(
+            entry["expression_properties"]["turns"]
+        ) == "App::PropertyFloat"
+        params = core.helix_parameters(closed_sketch, 0)
+        assert abs(params["turns"] - 4.0) < 1e-5, params
+        curve = core.helix_curve_points(closed_sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+        sheet.set("A3", "5")
+        document.recompute()
+        params = core.helix_parameters(closed_sketch, 0)
+        assert abs(params["turns"] - 5.0) < 1e-5, params
+        curve = core.helix_curve_points(closed_sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+        sheet.set("A3", "3.3")
+        document.recompute()
+        assert abs(
+            core.evaluate_helix_expression(
+                closed_sketch, "turns", "Sheet.closed_turns"
+            )
+            - 3.3
+        ) < 1e-6
+        params = core.helix_parameters(closed_sketch, 0)
+        assert abs(params["turns"] - 3.0) < 1e-5, params
+        curve = core.helix_curve_points(closed_sketch, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6)
+        assert core.sync_expressions(closed_sketch, solve_after=False) is False
+        try:
+            core.evaluate_helix_expression(
+                closed_sketch,
+                "turns",
+                "1",
+                spec={"kind": "path", "closed": True},
+            )
+        except ValueError as error:
+            assert "more than one turn" in str(error).lower(), error
+        else:
+            raise AssertionError("accepted one turn on a closed loop helix")
+
+        path = os.path.join(
+            tempfile.gettempdir(), "sketch3d_turns_expressions.FCStd"
+        )
+        if os.path.exists(path):
+            os.remove(path)
+        document.saveAs(path)
+        App.closeDocument(document_name)
+        reopened = App.openDocument(path)
+        try:
+            reopened_sheet = reopened.getObject("Sheet")
+            reopened_sheet.set("A2", "5")
+            reopened.recompute()
+            reopened_open = reopened.getObject("OpenTurnsExpr")
+            params = core.helix_parameters(reopened_open, 0)
+            assert abs(params["turns"] - 5.0) < 1e-4, params
+            assert params["expressions"]["turns"] == "Sheet.open_turns", params
+        finally:
+            App.closeDocument(reopened.Name)
+    finally:
+        if document_name in App.listDocuments():
+            App.closeDocument(document_name)
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
+def test_closed_circle_helix_is_c2_and_sweeps_with_frenet():
+    document = App.newDocument("closed_helix_sweep")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (50, 0, 0))
+        circle = core.add_circle(sketch, centre, rim, (0, 0, 1))
+        core.solve(sketch, recompute=True)
+        refs = helix.order_path_refs(
+            [tuple(float(c) for c in point) for point in sketch.Points],
+            core.segments(sketch),
+            core.arcs(sketch),
+            [],
+            [],
+            [circle],
+            core.circles(sketch),
+            core.circle_normals(sketch),
+        )
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 20.0,
+                "pitch_mode": "Average",
+                "start_radius": 4.0,
+                "end_radius": 4.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+            },
+        )
+        assert index == 0 and "locked" in message.lower(), (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        helix_edges = [
+            edge
+            for edge in sketch.Shape.Edges
+            if edge.Curve.TypeId == "Part::GeomBSplineCurve"
+        ]
+        assert len(helix_edges) == 1, [
+            edge.Curve.TypeId for edge in sketch.Shape.Edges
+        ]
+        path_edge = helix_edges[0]
+        assert path_edge.Closed
+        assert path_edge.Curve.isPeriodic()
+        first = path_edge.FirstParameter
+        last = path_edge.LastParameter
+        first_d2 = path_edge.Curve.getD2(first)[2]
+        last_d2 = path_edge.Curve.getD2(last)[2]
+        assert (first_d2 - last_d2).Length < 1e-7, (first_d2 - last_d2).Length
+
+        start = path_edge.valueAt(first)
+        tangent = path_edge.tangentAt(first)
+        profile = document.addObject("Part::Feature", "Profile")
+        profile.Shape = Part.Face(
+            Part.Wire([Part.Circle(start, tangent, 1.0).toShape()])
+        )
+        path = document.addObject("Part::Feature", "SweepPath")
+        path.Shape = path_edge
+        sweep = document.addObject("Part::Sweep", "Sweep")
+        sweep.Sections = [profile]
+        sweep.Spine = (path, ["Edge1"])
+        sweep.Solid = True
+        sweep.Frenet = True
+        document.recompute()
+        solid = sweep.Shape
+        assert not solid.isNull()
+        assert solid.isValid(), sweep.State
+        assert solid.isClosed()
+        assert len(solid.Faces) == 1, len(solid.Faces)
+        expected = math.pi * path_edge.Length
+        assert abs(solid.Volume - expected) <= expected * 0.01, (
+            solid.Volume,
+            expected,
+        )
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_closed_circle_helix_handles_tilt_and_point_delete():
+    document = App.newDocument("closed_circle_helix_tilt")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (40, 0, 0))
+        normal = (0.0, 1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0))
+        circle = core.add_circle(sketch, centre, rim, normal)
+        core.solve(sketch, recompute=True)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Circle", circle, False]],
+                "closed": True,
+                "hand": "Left",
+                "pitch": 20.0,
+                "pitch_mode": "Minimum",
+                "start_radius": 4.0,
+                "end_radius": 4.0,
+                "start_condition": "Parallel",
+                "end_condition": "Parallel",
+                "start_clock": 30.0,
+            },
+        )
+        assert index == 0 and "locked" in message.lower(), (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        curve = core.helix_curve_points(sketch, 0)
+        assert curve is not None and _point_close(curve[0], curve[-1], 1e-6)
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True, params
+        assert abs(params["start_clock"] - 30.0) < 1e-6, params
+        entry = core.helices(sketch)[0]
+        row_index = core.find_clock_constraint(sketch, entry["start_line"])
+        assert core.set_constraint_value(sketch, row_index, 75.0)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        params = core.helix_parameters(sketch, 0)
+        assert abs(params["start_clock"] - 75.0) < 1e-6, params
+        curve = core.helix_curve_points(sketch, 0)
+        assert curve is not None and _point_close(curve[0], curve[-1], 1e-6)
+
+        assert core.delete_point(sketch, centre)
+        assert core.circles(sketch) == [], core.circles(sketch)
+        assert core.helices(sketch) == [], core.helices(sketch)
+        assert core.segments(sketch) == [], core.segments(sketch)
+        assert len(sketch.Points) == 1, [
+            tuple(float(c) for c in point) for point in sketch.Points
+        ]
+        assert _point_close(tuple(sketch.Points[0]), (40.0, 0.0, 0.0), 1e-6)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_tilted_circle_helix_scale_preview_matches_result():
+    document = App.newDocument("circle_helix_scale_preview")
+    try:
+        sketch = core.create(document)
+        centre = core.add_point(sketch, (0, 0, 0))
+        rim = core.add_point(sketch, (50, 0, 0))
+        normal = (0.0, 1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0))
+        circle = core.add_circle(sketch, centre, rim, normal)
+        core.solve(sketch, recompute=True)
+        index, message = core.add_helix(
+            sketch,
+            {
+                "kind": "path",
+                "path": [["Circle", circle, False]],
+                "closed": True,
+                "hand": "Left",
+                "pitch": 20.0,
+                "pitch_mode": "Average",
+                "start_radius": 4.0,
+                "end_radius": 4.0,
+                "start_condition": "Free",
+                "end_condition": "Free",
+                "start_clock": 30.0,
+            },
+        )
+        assert index == 0 and "locked" in message.lower(), (index, message)
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        before_points = [tuple(float(c) for c in point) for point in sketch.Points]
+        before_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        info = core.selection_scale_info(sketch, helices=[0])
+        assert info["ok"] is True, info
+        assert circle in info["members"]["circles"], info["members"]
+        anchor = (0.0, 0.0, 0.0)
+        factors = (2.0, 0.5, 1.0)
+        preview = core.selection_scale_preview(
+            sketch,
+            helices=[0],
+            anchor=anchor,
+            factors=factors,
+            axes="world",
+        )
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before_points
+        helix_preview = [row for row in preview if len(row) == len(before_curve)]
+        assert helix_preview, [len(row) for row in preview]
+        summary = core.scale_selection(
+            sketch,
+            helices=[0],
+            anchor=anchor,
+            factors=factors,
+            axes="world",
+        )
+        assert summary["helices"] == 1 and summary["ellipses"] == 0, summary
+        core.solve(sketch, recompute=True)
+        assert sketch.SolvedOK, sketch.SolverMessage
+        after_curve = [
+            tuple(float(c) for c in point)
+            for point in core.helix_curve_points(sketch, 0)
+        ]
+        assert len(after_curve) == len(before_curve)
+        for actual, planned in zip(after_curve, helix_preview[0]):
+            assert _point_close(actual, planned, 1e-4), (actual, planned)
+        assert _point_close(after_curve[0], after_curve[-1], 1e-6)
+        params = core.helix_parameters(sketch, 0)
+        assert params["closed"] is True, params
+        new_normal = core.circle_normals(sketch)[0]
+        assert max(
+            abs(new_normal[axis] - normal[axis]) for axis in range(3)
+        ) > 0.05, new_normal
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_closed_path_helix_handles_tilted_circuits_and_clock_edits():
+    document = App.newDocument("closed_helix_tilted")
+    try:
+        def add_square(sketch, outline):
+            for point in outline:
+                core.add_point(sketch, point)
+            for first, second in ((0, 1), (1, 2), (2, 3), (3, 0)):
+                core.add_segment(sketch, first, second)
+            core.solve(sketch, recompute=True)
+            return helix.order_path_refs(
+                [tuple(float(c) for c in point) for point in sketch.Points],
+                core.segments(sketch),
+                core.arcs(sketch),
+                [0, 1, 2, 3],
+                [],
+            )
+
+        vertical = core.create(document, name="ClosedVertical")
+        vertical_refs = add_square(
+            vertical, [(0, 0, 0), (100, 0, 0), (100, 0, 100), (0, 0, 100)]
+        )
+        index, message = core.add_helix(
+            vertical,
+            {
+                "kind": "path",
+                "path": vertical_refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 100.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+        assert index == 0, message
+        core.solve(vertical, recompute=True)
+        assert vertical.SolvedOK, vertical.SolverMessage
+        curve = core.helix_curve_points(vertical, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        assert core.helix_parameters(vertical, 0)["closed"] is True
+
+        skew = core.create(document, name="ClosedSkew")
+        skew_refs = add_square(
+            skew, [(0, 0, 0), (100, 0, 0), (100, 0, 100), (0, 40, 100)]
+        )
+        index, message = core.add_helix(
+            skew,
+            {
+                "kind": "path",
+                "path": skew_refs,
+                "closed": True,
+                "hand": "Left",
+                "pitch": 100.0,
+                "start_radius": 8.0,
+                "end_radius": 8.0,
+                "start_clock": 45.0,
+            },
+        )
+        assert index == 0, message
+        core.solve(skew, recompute=True)
+        assert skew.SolvedOK, skew.SolverMessage
+        curve = core.helix_curve_points(skew, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        params = core.helix_parameters(skew, 0)
+        assert params["closed"] is True, params
+        assert abs(params["start_clock"] - 45.0) < 1e-6, params
+
+        edited = core.create(document, name="ClosedClockEdit")
+        edited_refs = add_square(
+            edited, [(0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)]
+        )
+        index, message = core.add_helix(
+            edited,
+            {
+                "kind": "path",
+                "path": edited_refs,
+                "closed": True,
+                "hand": "Right",
+                "pitch": 100.0,
+                "start_radius": 10.0,
+                "end_radius": 10.0,
+            },
+        )
+        assert index == 0, message
+        core.solve(edited, recompute=True)
+        entry = core.helices(edited)[0]
+        row_index = core.find_clock_constraint(edited, entry["start_line"])
+        assert row_index is not None
+        assert core.set_constraint_value(edited, row_index, 90.0)
+        core.solve(edited, recompute=True)
+        assert edited.SolvedOK, edited.SolverMessage
+        curve = core.helix_curve_points(edited, 0)
+        assert _point_close(curve[0], curve[-1], 1e-6), (curve[0], curve[-1])
+        params = core.helix_parameters(edited, 0)
+        assert params["closed"] is True, params
+        assert abs(params["start_clock"] - 90.0) < 1e-6, params
+        clock_rows = [
+            row
+            for row in core.constraints_of(edited)
+            if row.get("type") == "ClockAngle"
+        ]
+        assert clock_rows and all(
+            row.get("normal") and row.get("reference") for row in clock_rows
+        ), clock_rows
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_an_open_segment_chain_is_filleted_at_every_corner():
+    """A multi-selected open chain rounds every joined corner it owns."""
+    document = App.newDocument("sketch3d_open_fillet_chain")
+    try:
+        sketch = core.create(document)
+        points = [
+            core.add_point(sketch, position)
+            for position in ((0, 0, 0), (10, 0, 0), (10, 10, 0), (20, 10, 0))
+        ]
+        segments = [
+            core.add_segment(sketch, points[index], points[index + 1])
+            for index in range(3)
+        ]
+        limit, problem = core.fillet_chain_limit(sketch, segments)
+        assert abs(limit - 5.0) < 1e-9, (limit, problem)
+        ok, message = core.fillet_chain(
+            sketch, segments, 2.0, keep_corner=False
+        )
+        assert ok, message
+        assert len(core.arcs(sketch)) == 2, core.arcs(sketch)
+        assert len(core.segments(sketch)) == 3, core.segments(sketch)
+        assert len(sketch.Points) == 8, len(sketch.Points)
+        assert "Filleted 2 corners" in message, message
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_a_closed_segment_chain_is_chamfered_at_every_corner():
+    """A closed multi-selected chain cuts all its corners, including the seam."""
+    document = App.newDocument("sketch3d_closed_chamfer_chain")
+    try:
+        sketch = core.create(document)
+        points = [
+            core.add_point(sketch, position)
+            for position in ((0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0))
+        ]
+        segments = [
+            core.add_segment(sketch, points[index], points[(index + 1) % 4])
+            for index in range(4)
+        ]
+        limit, problem = core.chamfer_chain_limit(sketch, segments)
+        assert abs(limit - 5.0) < 1e-9, (limit, problem)
+        ok, message = core.chamfer_chain(
+            sketch, segments, 2.0, keep_corner=False
+        )
+        assert ok, message
+        assert len(core.segments(sketch)) == 8, core.segments(sketch)
+        assert len(sketch.Points) == 8, len(sketch.Points)
+        assert len(core.arcs(sketch)) == 0, core.arcs(sketch)
+        assert "Chamfered 4 corners" in message, message
+        too_big, refusal = core.chamfer_chain(
+            sketch, list(range(8)), 4.0, keep_corner=False
+        )
+        assert not too_big and refusal, refusal
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_a_coincident_joined_chain_is_filleted_and_chamfered():
+    """Separate endpoints tied by Coincident count as chain corners."""
+    for tool in ("fillet", "chamfer"):
+        document = App.newDocument("sketch3d_coincident_chain_" + tool)
+        try:
+            sketch = core.create(document)
+            positions = (
+                (0, 0, 0),
+                (10, 0, 0),
+                (10, 0, 0),
+                (10, 10, 0),
+                (10, 10, 0),
+                (20, 10, 0),
+            )
+            points = [core.add_point(sketch, p) for p in positions]
+            segments = [
+                core.add_segment(sketch, points[0], points[1]),
+                core.add_segment(sketch, points[2], points[3]),
+                core.add_segment(sketch, points[4], points[5]),
+            ]
+            core.add_constraint(
+                sketch, {"type": "Coincident", "refs": [points[1], points[2]]}
+            )
+            core.add_constraint(
+                sketch, {"type": "Coincident", "refs": [points[3], points[4]]}
+            )
+            core.solve(sketch, recompute=True)
+            if tool == "fillet":
+                limit, problem = core.fillet_chain_limit(sketch, segments)
+                assert abs(limit - 5.0) < 1e-9, (limit, problem)
+                ok, message = core.fillet_chain(
+                    sketch, segments, 2.0, keep_corner=False
+                )
+            else:
+                limit, problem = core.chamfer_chain_limit(sketch, segments)
+                assert abs(limit - 5.0) < 1e-9, (limit, problem)
+                ok, message = core.chamfer_chain(
+                    sketch, segments, 2.0, keep_corner=False
+                )
+            assert ok, message
+            assert len(core.arcs(sketch)) == (2 if tool == "fillet" else 0)
+            assert len(core.segments(sketch)) == (3 if tool == "fillet" else 5)
+            assert not any(
+                row.get("type") == "Coincident"
+                for row in core.constraints_of(sketch)
+            ), core.constraints_of(sketch)
+        finally:
+            App.closeDocument(document.Name)
+
+
+def test_a_closed_coincident_chain_is_filleted_and_chamfered():
+    """All four Coincident-joined corners of a closed loop are shaped."""
+    for tool in ("fillet", "chamfer"):
+        document = App.newDocument("sketch3d_closed_coincident_" + tool)
+        try:
+            sketch = core.create(document)
+            positions = (
+                (0, 0, 0),
+                (10, 0, 0),
+                (10, 0, 0),
+                (10, 10, 0),
+                (10, 10, 0),
+                (0, 10, 0),
+                (0, 10, 0),
+                (0, 0, 0),
+            )
+            points = [core.add_point(sketch, p) for p in positions]
+            segments = [
+                core.add_segment(sketch, points[index], points[index + 1])
+                for index in (0, 2, 4, 6)
+            ]
+            for first, second in ((1, 2), (3, 4), (5, 6), (7, 0)):
+                core.add_constraint(
+                    sketch,
+                    {"type": "Coincident", "refs": [points[first], points[second]]},
+                )
+            core.solve(sketch, recompute=True)
+            if tool == "fillet":
+                ok, message = core.fillet_chain(
+                    sketch, segments, 2.0, keep_corner=False
+                )
+            else:
+                ok, message = core.chamfer_chain(
+                    sketch, segments, 2.0, keep_corner=False
+                )
+            assert ok, message
+            assert len(core.arcs(sketch)) == (4 if tool == "fillet" else 0)
+            assert len(core.segments(sketch)) == (4 if tool == "fillet" else 8)
+        finally:
+            App.closeDocument(document.Name)
+
+
+def test_a_coincident_chain_keeps_a_constraint_on_a_joined_end():
+    """A Lock on one side of a Coincident joint stays on the merged corner."""
+    document = App.newDocument("sketch3d_coincident_keep_lock")
+    try:
+        sketch = core.create(document)
+        positions = (
+            (0, 0, 0),
+            (10, 0, 0),
+            (10, 0, 0),
+            (10, 10, 0),
+            (10, 10, 0),
+            (20, 10, 0),
+        )
+        points = [core.add_point(sketch, p) for p in positions]
+        segments = [
+            core.add_segment(sketch, points[0], points[1]),
+            core.add_segment(sketch, points[2], points[3]),
+            core.add_segment(sketch, points[4], points[5]),
+        ]
+        core.add_constraint(
+            sketch, {"type": "Coincident", "refs": [points[1], points[2]]}
+        )
+        core.add_constraint(
+            sketch, {"type": "Coincident", "refs": [points[3], points[4]]}
+        )
+        core.add_constraint(
+            sketch,
+            {"type": "Lock", "refs": [points[2]], "value": [10.0, 0.0, 0.0]},
+        )
+        core.solve(sketch, recompute=True)
+        ok, message = core.fillet_chain(sketch, segments, 2.0, keep_corner=True)
+        assert ok, message
+        locks = [
+            row
+            for row in core.constraints_of(sketch)
+            if row.get("type") == "Lock"
+        ]
+        assert len(locks) == 1, locks
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_a_single_coincident_corner_pair_can_be_shaped():
+    """Two Coincident-joined segments work with the single-corner tools too."""
+    for tool in ("fillet", "chamfer"):
+        document = App.newDocument("sketch3d_coincident_pair_" + tool)
+        try:
+            sketch = core.create(document)
+            points = [
+                core.add_point(sketch, p)
+                for p in ((0, 0, 0), (10, 0, 0), (10, 0, 0), (10, 10, 0))
+            ]
+            first = core.add_segment(sketch, points[0], points[1])
+            second = core.add_segment(sketch, points[2], points[3])
+            core.add_constraint(
+                sketch, {"type": "Coincident", "refs": [points[1], points[2]]}
+            )
+            core.solve(sketch, recompute=True)
+            if tool == "fillet":
+                ok, message = core.fillet_corner(
+                    sketch, first, second, 2.0, keep_corner=False
+                )
+            else:
+                ok, message = core.chamfer_corner(
+                    sketch, first, second, 2.0, keep_corner=False
+                )
+            assert ok, message
+            assert len(core.arcs(sketch)) == (1 if tool == "fillet" else 0)
+            assert len(core.segments(sketch)) == (2 if tool == "fillet" else 3)
+        finally:
+            App.closeDocument(document.Name)
+
+
+def test_trimex_core_line_arc_and_bspline_geometry():
+    """3D Trimex extends and trims a line, an arc and a real B-spline."""
+
+    def near_vector(actual, expected, tolerance=1e-5):
+        return all(
+            abs(float(a) - float(b)) <= tolerance
+            for a, b in zip(actual, expected)
+        )
+
+    # A line extends and trims from either end point.
+    document = App.newDocument("sketch3d_trimex_line")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (10, 0, 0))
+        core.add_segment(sketch, first, second)
+        assert core.trimex_info(sketch, points=[second], segments=[0])["ok"]
+        assert not core.trimex_info(sketch, points=[], segments=[0])["ok"]
+        end_only = core.trimex_info(sketch, points=[second])
+        assert end_only["ok"] and end_only["kind"] == "Segment"
+        assert end_only["index"] == 0 and end_only["endpoint"] == "end"
+        preview = core.trimex_preview(
+            sketch, points=[second], segments=[0], amount=4.0
+        )
+        assert len(preview) == 1, preview
+        assert near_vector(preview[0][-1], (14, 0, 0))
+        summary = core.trimex_apply(
+            sketch, points=[second], segments=[0], amount=4.0
+        )
+        assert summary["action"] == "Extended"
+        assert summary["kind"] == "Segment"
+        assert abs(summary["length_before"] - 10.0) < 1e-6
+        assert abs(summary["length_after"] - 14.0) < 1e-6
+        assert near_vector(tuple(sketch.Points[second]), (14, 0, 0))
+        summary = core.trimex_apply(
+            sketch, points=[first], segments=[0], amount=-5.0
+        )
+        assert summary["action"] == "Trimmed"
+        assert near_vector(tuple(sketch.Points[first]), (5, 0, 0))
+        try:
+            core.trimex_apply(sketch, points=[first], segments=[0], amount=-20.0)
+            raise AssertionError("an over-trim was accepted")
+        except ValueError as error:
+            assert "too large" in str(error), str(error)
+        try:
+            core.trimex_preview(sketch, points=[first], segments=[0], amount=0.0)
+            raise AssertionError("a zero amount was accepted")
+        except ValueError as error:
+            assert "positive amount" in str(error), str(error)
+        core.add_constraint(
+            sketch, {"type": "Lock", "refs": [second], "value": [14, 0, 0]}
+        )
+        locked = core.trimex_info(sketch, points=[second], segments=[0])
+        assert not locked["ok"] and "locked" in locked["reason"].lower(), locked
+    finally:
+        App.closeDocument(document.Name)
+
+    # An arc extends along its tangent and trims back by arc length.
+    document = App.newDocument("sketch3d_trimex_arc")
+    try:
+        sketch = core.create(document)
+        start = core.add_point(sketch, (10, 0, 0))
+        middle = core.add_point(
+            sketch,
+            (10 * math.cos(math.pi / 4), 10 * math.sin(math.pi / 4), 0),
+        )
+        end = core.add_point(sketch, (0, 10, 0))
+        core.add_arc(sketch, start, middle, end)
+        info = core.trimex_info(sketch, points=[end], arcs=[0])
+        assert info["ok"] and info["endpoint"] == "end", info
+        end_only = core.trimex_info(sketch, points=[end])
+        assert end_only["ok"] and end_only["kind"] == "Arc", end_only
+        assert end_only["index"] == 0 and end_only["endpoint"] == "end"
+        middle_only = core.trimex_info(sketch, points=[middle])
+        assert not middle_only["ok"], middle_only
+        middle_info = core.trimex_info(sketch, points=[middle], arcs=[0])
+        assert not middle_info["ok"] and "middle" in middle_info["reason"].lower()
+        expected_end = (
+            10 * math.cos(math.pi / 2 + 0.5),
+            10 * math.sin(math.pi / 2 + 0.5),
+            0,
+        )
+        preview = core.trimex_preview(sketch, points=[end], arcs=[0], amount=5.0)
+        assert near_vector(preview[0][-1], expected_end), preview[0][-1]
+        summary = core.trimex_apply(sketch, points=[end], arcs=[0], amount=5.0)
+        assert summary["action"] == "Extended"
+        assert abs(summary["length_after"] - summary["length_before"] - 5.0) < 1e-6
+        assert near_vector(tuple(sketch.Points[end]), expected_end)
+        assert near_vector(
+            tuple(sketch.Points[middle]),
+            (10 * math.cos(math.pi / 4), 10 * math.sin(math.pi / 4), 0),
+        )
+        summary = core.trimex_apply(sketch, points=[end], arcs=[0], amount=-5.0)
+        assert summary["action"] == "Trimmed"
+        assert near_vector(tuple(sketch.Points[end]), (0, 10, 0))
+        summary = core.trimex_apply(sketch, points=[start], arcs=[0], amount=-2.0)
+        assert abs(summary["length_before"] - summary["length_after"] - 2.0) < 1e-6
+        assert near_vector(
+            tuple(sketch.Points[start]),
+            (10 * math.cos(0.2), 10 * math.sin(0.2), 0),
+        )
+        try:
+            core.trimex_apply(sketch, points=[end], arcs=[0], amount=-100.0)
+            raise AssertionError("an over-trim was accepted")
+        except ValueError as error:
+            assert "too large" in str(error), str(error)
+    finally:
+        App.closeDocument(document.Name)
+
+    # A real B-spline extends and trims tangentially at either pole end.
+    document = App.newDocument("sketch3d_trimex_bspline")
+    try:
+        sketch = core.create(document)
+        poles = [(0, 0, 0), (1, 2, 0), (3, 3, 0), (6, 1, 0), (9, 2, 0)]
+        indices = [core.add_point(sketch, pole) for pole in poles]
+        core.add_bspline(
+            sketch,
+            {
+                "poles": indices,
+                "degree": 3,
+                "knots": [0.0, 0.5, 1.0],
+                "multiplicities": [4, 1, 4],
+                "weights": [1.0] * 5,
+                "periodic": False,
+            },
+        )
+        old_length = core.bspline_shape(sketch, 0).Length
+        info = core.trimex_info(sketch, points=[indices[-1]], bsplines=[0])
+        assert info["ok"] and info["endpoint"] == "end", info
+        end_only = core.trimex_info(sketch, points=[indices[-1]])
+        assert end_only["ok"] and end_only["kind"] == "BSpline", end_only
+        assert end_only["index"] == 0 and end_only["endpoint"] == "end"
+        interior_only = core.trimex_info(sketch, points=[indices[2]])
+        assert not interior_only["ok"], interior_only
+        pole_and_end = core.trimex_info(
+            sketch, points=[indices[2], indices[-1]]
+        )
+        assert pole_and_end["ok"] and pole_and_end["kind"] == "BSpline"
+        assert pole_and_end["endpoint"] == "end"
+        explicit_poles = core.trimex_info(
+            sketch, points=[indices[2], indices[-1]], bsplines=[0]
+        )
+        assert explicit_poles["ok"] and explicit_poles["kind"] == "BSpline"
+        assert explicit_poles["endpoint"] == "end"
+        before = [tuple(float(c) for c in point) for point in sketch.Points]
+        preview = core.trimex_preview(
+            sketch, points=[indices[-1]], bsplines=[0], amount=4.0
+        )
+        far = (12.794733192202054, 3.264911064067352, 0.0)
+        assert near_vector(preview[0][-1], far), preview[0][-1]
+        assert [tuple(float(c) for c in point) for point in sketch.Points] == before
+        summary = core.trimex_apply(
+            sketch, points=[indices[-1]], bsplines=[0], amount=4.0
+        )
+        assert summary["action"] == "Extended"
+        assert summary["kind"] == "BSpline"
+        assert abs(summary["length_after"] - old_length - 4.0) < 1e-4
+        assert len(sketch.Points) == len(core.bspline_poles(sketch, 0))
+        assert near_vector(core.bspline_curve_points(sketch, 0)[-1], far)
+        assert summary["point"] in core.bspline_poles(sketch, 0)
+        trimmed = core.trimex_apply(
+            sketch, points=[summary["point"]], bsplines=[0], amount=-3.0
+        )
+        assert trimmed["action"] == "Trimmed"
+        assert abs(
+            trimmed["length_after"] - (summary["length_after"] - 3.0)
+        ) < 1e-4
+        start_pole = core.bspline_poles(sketch, 0)[0]
+        extended = core.trimex_apply(
+            sketch, points=[start_pole], bsplines=[0], amount=2.0
+        )
+        assert extended["action"] == "Extended"
+        assert abs(
+            extended["length_after"] - extended["length_before"] - 2.0
+        ) < 1e-4
+        assert len(sketch.Points) == len(core.bspline_poles(sketch, 0))
+    finally:
+        App.closeDocument(document.Name)
+
+    # Grouped geometry is refused.
+    document = App.newDocument("sketch3d_trimex_group")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        second = core.add_point(sketch, (8, 0, 0))
+        core.add_segment(sketch, first, second)
+        core.group_elements(sketch, segments=[0])
+        grouped = core.trimex_info(sketch, points=[second], segments=[0])
+        assert not grouped["ok"] and "ungroup" in grouped["reason"].lower()
+    finally:
+        App.closeDocument(document.Name)
+
+    # A grouped arc middle or B-spline interior pole is refused too.
+    document = App.newDocument("sketch3d_trimex_group_control")
+    try:
+        sketch = core.create(document)
+        start = core.add_point(sketch, (10, 0, 0))
+        middle = core.add_point(sketch, (0, 10, 0))
+        end = core.add_point(sketch, (-10, 0, 0))
+        core.add_arc(sketch, start, middle, end)
+        core.group_elements(sketch, points=[middle])
+        grouped_arc = core.trimex_info(sketch, points=[start], arcs=[0])
+        assert not grouped_arc["ok"], grouped_arc
+        assert "ungroup" in grouped_arc["reason"].lower(), grouped_arc
+
+        curve_sketch = core.create(document)
+        poles = [(0, 0, 0), (1, 2, 0), (3, 3, 0), (6, 1, 0), (9, 2, 0)]
+        indices = [core.add_point(curve_sketch, pole) for pole in poles]
+        core.add_bspline(
+            curve_sketch,
+            {
+                "poles": indices,
+                "degree": 3,
+                "knots": [0.0, 0.5, 1.0],
+                "multiplicities": [4, 1, 4],
+                "weights": [1.0] * 5,
+                "periodic": False,
+            },
+        )
+        core.group_elements(curve_sketch, points=[indices[2]])
+        grouped_curve = core.trimex_info(
+            curve_sketch, points=[indices[-1]], bsplines=[0]
+        )
+        assert not grouped_curve["ok"], grouped_curve
+        assert "ungroup" in grouped_curve["reason"].lower(), grouped_curve
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_knot_creates_closed_overhand_bspline_with_size_and_tightness():
+    """3D Knot makes a closed periodic overhand-knot B-spline in free space."""
+
+    def near(actual, expected, tolerance=1e-5):
+        return abs(float(actual) - float(expected)) <= tolerance
+
+    document = App.newDocument("sketch3d_knot")
+    try:
+        sketch = core.create(document)
+        origin = tuple(float(c) for c in sketch.PlaneOrigin)
+        points = core.knot_points(
+            sketch, kind="Simple overhand knot", tightness=1.0, size=20.0
+        )
+        assert len(points) == core.KNOT_SAMPLES
+        spans = [
+            max(point[axis] for point in points)
+            - min(point[axis] for point in points)
+            for axis in range(3)
+        ]
+        assert near(max(spans), 20.0), spans
+        assert spans[2] > 3.0, spans
+        for axis in range(3):
+            centre = (
+                max(point[axis] for point in points)
+                + min(point[axis] for point in points)
+            ) * 0.5
+            assert near(centre, origin[axis]), (axis, centre, origin)
+
+        summary = core.add_knot(
+            sketch, kind="overhand", tightness=1.0, size=20.0
+        )
+        assert summary["ok"] is True
+        assert summary["index"] == 0
+        assert summary["kind"] == "overhand"
+        assert summary["label"] == "Simple overhand knot"
+        assert summary["tightness"] == 1.0 and summary["size"] == 20.0
+        assert len(core.bsplines(sketch)) == 1
+        entry = core.bsplines(sketch)[0]
+        assert entry["periodic"] is True
+        assert entry["degree"] == 3
+        poles = core.bspline_poles(sketch, 0)
+        assert len(poles) == len(entry["poles"]) and len(poles) > 20
+        shape = core.bspline_shape(sketch, 0)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 20.0, 1e-4)
+        assert box.ZLength > 3.0, box.ZLength
+        sampled = core.bspline_curve_points(sketch, 0)
+        assert sampled and all(
+            math.isfinite(coordinate)
+            for point in sampled
+            for coordinate in point
+        )
+
+        # Default arguments create the same overhand knot as a second curve.
+        default = core.add_knot(sketch)
+        assert default["kind"] == "overhand"
+        assert default["index"] == 1
+        assert len(core.bsplines(sketch)) == 2
+
+        # Size scales the knot linearly without changing its proportions.
+        larger = core.knot_points(sketch, tightness=1.0, size=40.0)
+        larger_spans = [
+            max(point[axis] for point in larger)
+            - min(point[axis] for point in larger)
+            for axis in range(3)
+        ]
+        for small_span, large_span in zip(spans, larger_spans):
+            assert near(large_span, small_span * 2.0), (small_span, large_span)
+
+        # Tightness changes the knot shape while size keeps the same span.
+        tighter = core.knot_points(sketch, tightness=3.0, size=20.0)
+        tighter_spans = [
+            max(point[axis] for point in tighter)
+            - min(point[axis] for point in tighter)
+            for axis in range(3)
+        ]
+        assert near(max(tighter_spans), 20.0), tighter_spans
+        assert tighter_spans[2] > spans[2] + 1.0, (spans, tighter_spans)
+        assert any(
+            not near(a, b)
+            for first, second in zip(points, tighter)
+            for a, b in zip(first, second)
+        )
+
+        # The knot is placed around the given origin and normal in free space.
+        shifted = core.knot_points(
+            sketch, tightness=1.0, size=10.0, origin=(5, 6, 7), normal=(0, 1, 0)
+        )
+        for axis, wanted in enumerate((5.0, 6.0, 7.0)):
+            centre = (
+                max(point[axis] for point in shifted)
+                + min(point[axis] for point in shifted)
+            ) * 0.5
+            assert near(centre, wanted), (axis, centre, wanted)
+        shifted_spans = [
+            max(point[axis] for point in shifted)
+            - min(point[axis] for point in shifted)
+            for axis in range(3)
+        ]
+        assert near(max(shifted_spans), 10.0), shifted_spans
+        assert shifted_spans[1] > 1.5, shifted_spans
+
+        for kwargs, expected in (
+            ({"kind": "nope"}, "unknown knot type"),
+            ({"tightness": 0.0}, "greater than zero"),
+            ({"size": -1.0}, "greater than zero"),
+        ):
+            try:
+                core.add_knot(sketch, **kwargs)
+                raise AssertionError("invalid knot input was accepted")
+            except ValueError as error:
+                assert expected in str(error).lower(), str(error)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_knot_periodic_bspline_survives_save_and_reload():
+    """A created periodic knot B-spline keeps its closed shape after reload."""
+    path = os.path.join(tempfile.gettempdir(), "sketch3d_knot_reload.FCStd")
+    if os.path.exists(path):
+        os.remove(path)
+    document_name = "knot_save_reload"
+    document = App.newDocument(document_name)
+    try:
+        sketch = core.create(document)
+        summary = core.add_knot(
+            sketch, kind="overhand", tightness=2.0, size=12.0
+        )
+        original_shape = core.bspline_shape(sketch, summary["index"])
+        assert original_shape is not None and original_shape.isClosed()
+        document.recompute()
+        document.saveAs(path)
+        App.closeDocument(document_name)
+
+        reopened = App.openDocument(path)
+        try:
+            restored = reopened.getObject("Sketch3D")
+            assert restored is not None
+            assert len(core.bsplines(restored)) == 1
+            entry = core.bsplines(restored)[0]
+            assert entry["periodic"] is True, entry
+            shape = core.bspline_shape(restored, 0)
+            assert shape is not None and shape.isClosed() and shape.isValid()
+            box = shape.BoundBox
+            assert abs(
+                max(box.XLength, box.YLength, box.ZLength) - 12.0
+            ) < 1e-4, (box.XLength, box.YLength, box.ZLength)
+            assert abs(shape.Length - original_shape.Length) < 1e-6
+
+            # The stored knot values survive the reload and stay editable.
+            info = core.knot_info(restored, 0)
+            assert info is not None
+            assert info["kind"] == "overhand"
+            assert abs(info["tightness"] - 2.0) < 1e-12
+            assert abs(info["size"] - 12.0) < 1e-12
+            assert info["open_ends"] is False
+            poles_before = core.bspline_poles(restored, 0)
+            points_before = len(restored.Points)
+            updated = core.update_knot(
+                restored, 0, tightness=2.5, size=9.0, open_ends=True
+            )
+            assert updated["index"] == 0 and updated["open_ends"] is True
+            assert core.bspline_poles(restored, 0) == poles_before
+            assert len(restored.Points) == points_before
+            assert core.bsplines(restored)[0]["periodic"] is False
+            opened_shape = core.bspline_shape(restored, 0)
+            assert opened_shape is not None
+            assert not opened_shape.isClosed() and opened_shape.isValid()
+            opened_box = opened_shape.BoundBox
+            assert abs(
+                max(
+                    opened_box.XLength,
+                    opened_box.YLength,
+                    opened_box.ZLength,
+                )
+                - 9.0
+            ) < 1e-4
+            reopened_info = core.knot_info(restored, 0)
+            assert reopened_info["open_ends"] is True
+            assert abs(reopened_info["size"] - 9.0) < 1e-12
+        finally:
+            App.closeDocument(reopened.Name)
+    finally:
+        if document_name in App.listDocuments():
+            App.closeDocument(document_name)
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_open_ends_knot_and_update_keep_in_place_poles_and_frame():
+    """Open-ended knots fit in place and edits keep the same pole points."""
+
+    def near(actual, expected, tolerance=1e-5):
+        return abs(float(actual) - float(expected)) <= tolerance
+
+    document = App.newDocument("sketch3d_knot_open_edit")
+    try:
+        sketch = core.create(document)
+        origin = (3.0, 4.0, 5.0)
+        normal = (0.0, 1.0, 0.0)
+        closed_summary = core.add_knot(
+            sketch,
+            tightness=1.0,
+            size=20.0,
+            origin=origin,
+            normal=normal,
+        )
+        assert closed_summary["open_ends"] is False
+        info = core.knot_info(sketch, 0)
+        assert info is not None and info["open_ends"] is False
+        assert info["origin"] == origin and info["normal"] == normal
+        pole_indices = core.bspline_poles(sketch, 0)
+        assert len(pole_indices) == len(core.bsplines(sketch)[0]["poles"])
+        assert len(pole_indices) > 20
+
+        open_points = core.knot_points(
+            sketch,
+            tightness=1.0,
+            size=20.0,
+            origin=origin,
+            normal=normal,
+            open_ends=True,
+        )
+        assert len(open_points) == core.KNOT_SAMPLES - 1
+
+        summary = core.add_knot(
+            sketch,
+            tightness=2.0,
+            size=12.0,
+            origin=origin,
+            normal=normal,
+            open_ends=True,
+        )
+        assert summary["ok"] is True
+        assert summary["index"] == 1 and summary["open_ends"] is True
+        entry = core.bsplines(sketch)[1]
+        assert entry["periodic"] is False, entry
+        assert len(entry["poles"]) == len(pole_indices)
+        shape = core.bspline_shape(sketch, 1)
+        assert shape is not None and not shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 12.0, 1e-4)
+        assert box.YLength > 3.0, box.YLength
+        low = (box.XMin, box.YMin, box.ZMin)
+        high = (box.XMax, box.YMax, box.ZMax)
+        for axis, wanted in enumerate(origin):
+            assert near((low[axis] + high[axis]) * 0.5, wanted, 1e-4)
+        first = shape.valueAt(shape.FirstParameter)
+        last = shape.valueAt(shape.LastParameter)
+        assert (first - last).Length > 0.1
+        opened_info = core.knot_info(sketch, 1)
+        assert opened_info["open_ends"] is True
+        assert opened_info["origin"] == origin and opened_info["normal"] == normal
+        assert near(opened_info["tightness"], 2.0, 1e-12)
+        assert near(opened_info["size"], 12.0, 1e-12)
+
+        points_before = len(sketch.Points)
+        updated = core.update_knot(
+            sketch, 0, open_ends=True, tightness=2.5, size=8.0
+        )
+        assert updated["index"] == 0 and updated["open_ends"] is True
+        assert len(core.bsplines(sketch)) == 2
+        assert core.bspline_poles(sketch, 0) == pole_indices
+        assert len(sketch.Points) == points_before
+        entry = core.bsplines(sketch)[0]
+        assert entry["periodic"] is False, entry
+        shape = core.bspline_shape(sketch, 0)
+        assert shape is not None and not shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 8.0, 1e-4)
+        assert box.YLength > 1.5, box.YLength
+        low = (box.XMin, box.YMin, box.ZMin)
+        high = (box.XMax, box.YMax, box.ZMax)
+        for axis, wanted in enumerate(origin):
+            assert near((low[axis] + high[axis]) * 0.5, wanted, 1e-4)
+        updated_info = core.knot_info(sketch, 0)
+        assert updated_info["open_ends"] is True
+        assert updated_info["origin"] == origin and updated_info["normal"] == normal
+        assert near(updated_info["tightness"], 2.5, 1e-12)
+        assert near(updated_info["size"], 8.0, 1e-12)
+
+        closed_again = core.update_knot(
+            sketch, 0, open_ends=False, tightness=1.0, size=20.0
+        )
+        assert closed_again["open_ends"] is False
+        entry = core.bsplines(sketch)[0]
+        assert entry["periodic"] is True, entry
+        shape = core.bspline_shape(sketch, 0)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 20.0, 1e-4)
+
+        try:
+            core.update_knot(sketch, 99, size=5.0)
+            raise AssertionError("updating a missing knot was accepted")
+        except ValueError as error:
+            assert "not a 3d knot" in str(error).lower(), str(error)
+        try:
+            core.update_knot(sketch, 0, tightness=0.0)
+            raise AssertionError("an invalid knot edit was accepted")
+        except ValueError as error:
+            assert "greater than zero" in str(error).lower(), str(error)
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_monkey_fist_knot_has_ball_shape_closed_open_and_edits():
+    """Monkey's Fist follows the knot controls and edits in place."""
+
+    def near(actual, expected, tolerance=1e-5):
+        return abs(float(actual) - float(expected)) <= tolerance
+
+    document = App.newDocument("sketch3d_monkey_fist")
+    try:
+        sketch = core.create(document)
+        for alias in (
+            "Monkey's Fist",
+            "monkey's fist knot",
+            "monkeys_fist",
+            "monkeys-fist",
+            "monkey fist",
+            "Monkey",
+        ):
+            assert core.knot_type_id(alias) == "monkeys_fist", alias
+        assert core.KNOT_LABELS["monkeys_fist"] == "Monkey's Fist knot"
+
+        origin = tuple(float(c) for c in sketch.PlaneOrigin)
+        points = core.knot_points(
+            sketch, kind="Monkey's Fist", tightness=1.0, size=20.0
+        )
+        assert len(points) == core.KNOT_SAMPLES
+        # The three coils connect at three distinct points, so no closed
+        # sample point is repeated.
+        assert len(
+            {tuple(round(value, 9) for value in point) for point in points}
+        ) == len(points)
+        spans = [
+            max(point[axis] for point in points)
+            - min(point[axis] for point in points)
+            for axis in range(3)
+        ]
+        assert near(max(spans), 20.0), spans
+        # The three coils fill a ball, so every axis has a wide span.
+        assert min(spans) > 15.0, spans
+        assert max(spans) - min(spans) < 2.0, spans
+        for axis in range(3):
+            centre = (
+                max(point[axis] for point in points)
+                + min(point[axis] for point in points)
+            ) * 0.5
+            assert near(centre, origin[axis]), (axis, centre, origin)
+
+        overhand = core.knot_points(
+            sketch, kind="overhand", tightness=1.0, size=20.0
+        )
+        assert any(
+            not near(a, b, 1e-3)
+            for first, second in zip(points, overhand)
+            for a, b in zip(first, second)
+        )
+
+        # Size scales the fist linearly without changing its proportions.
+        larger = core.knot_points(
+            sketch, kind="monkeys_fist", tightness=1.0, size=40.0
+        )
+        larger_spans = [
+            max(point[axis] for point in larger)
+            - min(point[axis] for point in larger)
+            for axis in range(3)
+        ]
+        for small_span, large_span in zip(spans, larger_spans):
+            assert near(large_span, small_span * 2.0), (small_span, large_span)
+
+        # Tightness changes the fist while its largest span stays at size.
+        tighter = core.knot_points(
+            sketch, kind="monkeys_fist", tightness=3.0, size=20.0
+        )
+        tighter_spans = [
+            max(point[axis] for point in tighter)
+            - min(point[axis] for point in tighter)
+            for axis in range(3)
+        ]
+        assert near(max(tighter_spans), 20.0), tighter_spans
+        assert min(tighter_spans) > 15.0, tighter_spans
+        assert any(
+            not near(a, b)
+            for first, second in zip(points, tighter)
+            for a, b in zip(first, second)
+        )
+
+        open_points = core.knot_points(
+            sketch,
+            kind="monkeys_fist",
+            tightness=1.0,
+            size=20.0,
+            open_ends=True,
+        )
+        assert len(open_points) == core.KNOT_SAMPLES - 1
+        assert len(
+            {tuple(round(value, 9) for value in point) for point in open_points}
+        ) == len(open_points)
+
+        shifted = core.knot_points(
+            sketch,
+            kind="monkeys_fist",
+            size=10.0,
+            origin=(5, 6, 7),
+            normal=(0, 1, 0),
+        )
+        shifted_spans = [
+            max(point[axis] for point in shifted)
+            - min(point[axis] for point in shifted)
+            for axis in range(3)
+        ]
+        assert near(max(shifted_spans), 10.0), shifted_spans
+        assert min(shifted_spans) > 7.0, shifted_spans
+        for axis, wanted in enumerate((5.0, 6.0, 7.0)):
+            centre = (
+                max(point[axis] for point in shifted)
+                + min(point[axis] for point in shifted)
+            ) * 0.5
+            assert near(centre, wanted), (axis, centre, wanted)
+
+        closed = core.add_knot(
+            sketch, kind="monkeys_fist", tightness=1.0, size=20.0
+        )
+        assert closed["ok"] is True
+        assert closed["kind"] == "monkeys_fist"
+        assert closed["label"] == "Monkey's Fist knot"
+        assert closed["open_ends"] is False
+        index = closed["index"]
+        entry = core.bsplines(sketch)[index]
+        assert entry["periodic"] is True
+        assert entry["degree"] == 3
+        poles = core.bspline_poles(sketch, index)
+        assert len(poles) == len(entry["poles"]) and len(poles) > 20
+        shape = core.bspline_shape(sketch, index)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 20.0, 1e-4)
+        assert min(box.XLength, box.YLength, box.ZLength) > 15.0, box
+        info = core.knot_info(sketch, index)
+        assert info["kind"] == "monkeys_fist"
+        assert info["label"] == "Monkey's Fist knot"
+        assert info["open_ends"] is False
+        assert near(info["tightness"], 1.0, 1e-12)
+        assert near(info["size"], 20.0, 1e-12)
+
+        # The open-ended Monkey's Fist has two free ends and keeps the same
+        # pole points as the closed fist.
+        opened = core.add_knot(
+            sketch,
+            kind="monkeys_fist",
+            tightness=2.0,
+            size=12.0,
+            open_ends=True,
+        )
+        open_index = opened["index"]
+        assert opened["open_ends"] is True
+        assert core.bspline_poles(sketch, open_index) and len(
+            core.bspline_poles(sketch, open_index)
+        ) == len(poles)
+        entry = core.bsplines(sketch)[open_index]
+        assert entry["periodic"] is False
+        open_shape = core.bspline_shape(sketch, open_index)
+        assert open_shape is not None
+        assert not open_shape.isClosed() and open_shape.isValid()
+        open_box = open_shape.BoundBox
+        assert near(
+            max(open_box.XLength, open_box.YLength, open_box.ZLength),
+            12.0,
+            1e-4,
+        )
+        first = open_shape.valueAt(open_shape.FirstParameter)
+        last = open_shape.valueAt(open_shape.LastParameter)
+        gap = (first - last).Length
+        assert 0.05 < gap < 12.0 * 0.2, gap
+        opened_info = core.knot_info(sketch, open_index)
+        assert opened_info["kind"] == "monkeys_fist"
+        assert opened_info["open_ends"] is True
+        assert near(opened_info["tightness"], 2.0, 1e-12)
+        assert near(opened_info["size"], 12.0, 1e-12)
+
+        # Editing keeps the pole points and the B-spline in place through
+        # closed/open changes, size and tightness changes and type changes.
+        point_count = len(sketch.Points)
+        updated = core.update_knot(
+            sketch, index, tightness=3.0, size=8.0, open_ends=True
+        )
+        assert updated["index"] == index and updated["open_ends"] is True
+        assert core.bspline_poles(sketch, index) == poles
+        assert len(sketch.Points) == point_count
+        entry = core.bsplines(sketch)[index]
+        assert entry["periodic"] is False
+        shape = core.bspline_shape(sketch, index)
+        assert shape is not None and not shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 8.0, 1e-4)
+        updated_info = core.knot_info(sketch, index)
+        assert updated_info["open_ends"] is True
+        assert near(updated_info["tightness"], 3.0, 1e-12)
+        assert near(updated_info["size"], 8.0, 1e-12)
+
+        closed_again = core.update_knot(
+            sketch, index, tightness=1.0, size=20.0, open_ends=False
+        )
+        assert closed_again["open_ends"] is False
+        assert core.bspline_poles(sketch, index) == poles
+        entry = core.bsplines(sketch)[index]
+        assert entry["periodic"] is True
+        shape = core.bspline_shape(sketch, index)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 20.0, 1e-4)
+
+        switched = core.update_knot(
+            sketch, index, kind="overhand", tightness=1.0, size=20.0
+        )
+        assert switched["kind"] == "overhand"
+        assert core.bspline_poles(sketch, index) == poles
+        shape = core.bspline_shape(sketch, index)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        assert core.knot_info(sketch, index)["kind"] == "overhand"
+
+        back = core.update_knot(
+            sketch, index, kind="Monkey's Fist", tightness=1.0, size=20.0
+        )
+        assert back["kind"] == "monkeys_fist"
+        assert core.bspline_poles(sketch, index) == poles
+        shape = core.bspline_shape(sketch, index)
+        assert shape is not None and shape.isClosed() and shape.isValid()
+        assert core.knot_info(sketch, index)["kind"] == "monkeys_fist"
+
+        # The full range of tightness factors still makes valid closed and
+        # open fists without collapsing the coils onto each other.
+        for tightness in (core.KNOT_MIN_TIGHTNESS, core.KNOT_MAX_TIGHTNESS):
+            extreme_points = core.knot_points(
+                sketch,
+                kind="monkeys_fist",
+                tightness=tightness,
+                size=15.0,
+            )
+            assert len(
+                {
+                    tuple(round(value, 9) for value in point)
+                    for point in extreme_points
+                }
+            ) == len(extreme_points)
+            for open_ends in (False, True):
+                result = core.update_knot(
+                    sketch,
+                    index,
+                    kind="monkeys_fist",
+                    tightness=tightness,
+                    size=15.0,
+                    open_ends=open_ends,
+                )
+                assert result["ok"] is True
+                shape = core.bspline_shape(sketch, index)
+                assert shape is not None and shape.isValid()
+                assert shape.isClosed() is (not open_ends)
+                box = shape.BoundBox
+                assert near(
+                    max(box.XLength, box.YLength, box.ZLength), 15.0, 1e-4
+                )
+                if open_ends:
+                    first = shape.valueAt(shape.FirstParameter)
+                    last = shape.valueAt(shape.LastParameter)
+                    gap = (first - last).Length
+                    assert 0.02 < gap < 15.0 * 0.2, gap
+
+        # Sample counts that do not divide evenly into three coils still
+        # close cleanly and produce a valid B-spline.
+        for steps in (10, 49):
+            summary = core.add_knot(
+                sketch,
+                kind="monkeys_fist",
+                tightness=1.0,
+                size=10.0,
+                steps=steps,
+            )
+            assert summary["ok"] is True
+            shape = core.bspline_shape(sketch, summary["index"])
+            assert shape is not None and shape.isClosed() and shape.isValid()
+            box = shape.BoundBox
+            assert near(
+                max(box.XLength, box.YLength, box.ZLength), 10.0, 1e-4
+            )
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_knot_keeps_scaled_moved_placement_and_legacy_knot_is_editable():
+    """Editing a scaled or moved knot keeps its current place and size."""
+
+    def near(actual, expected, tolerance=1e-5):
+        return abs(float(actual) - float(expected)) <= tolerance
+
+    document = App.newDocument("sketch3d_knot_transform_edit")
+    try:
+        sketch = core.create(document)
+        core.add_knot(sketch, tightness=1.0, size=7.0)
+        core.scale_selection(
+            sketch,
+            bsplines=[0],
+            anchor=(0.0, 0.0, 0.0),
+            factors=2.0,
+            axes="world",
+        )
+        shape = core.bspline_shape(sketch, 0)
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 14.0, 1e-4)
+        info = core.knot_info(sketch, 0)
+        assert near(info["size"], 14.0, 1e-4)
+        updated = core.update_knot(sketch, 0, tightness=2.0)
+        assert updated["size"] == info["size"]
+        shape = core.bspline_shape(sketch, 0)
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 14.0, 1e-4)
+        info = core.knot_info(sketch, 0)
+        assert near(info["tightness"], 2.0, 1e-12)
+
+        poles = core.bspline_poles(sketch, 0)
+        delta = (5.0, -2.0, 1.0)
+        core.set_points(
+            sketch,
+            {
+                pole: tuple(
+                    float(sketch.Points[pole][axis]) + delta[axis]
+                    for axis in range(3)
+                )
+                for pole in poles
+            },
+        )
+        updated = core.update_knot(sketch, 0, size=10.0)
+        assert updated["ok"] is True
+        shape = core.bspline_shape(sketch, 0)
+        box = shape.BoundBox
+        assert near(max(box.XLength, box.YLength, box.ZLength), 10.0, 1e-4)
+        centre = (
+            (box.XMin + box.XMax) * 0.5,
+            (box.YMin + box.YMax) * 0.5,
+            (box.ZMin + box.ZMax) * 0.5,
+        )
+        for axis in range(3):
+            assert near(centre[axis], delta[axis], 1e-4)
+
+        # A knot made before editable metadata existed still opens for edit.
+        legacy_sketch = core.create(document)
+        core.add_knot(legacy_sketch, tightness=1.0, size=12.0)
+        entries = core.bsplines(legacy_sketch)
+        entries[0].pop("knot", None)
+        core._set_bsplines(legacy_sketch, entries)
+        assert "knot" not in core.bsplines(legacy_sketch)[0]
+        legacy_info = core.knot_info(legacy_sketch, 0)
+        assert legacy_info is not None and legacy_info["open_ends"] is False
+        assert near(legacy_info["size"], 12.0, 1e-4)
+        legacy_update = core.update_knot(
+            legacy_sketch, 0, tightness=2.0, open_ends=True, size=8.0
+        )
+        assert legacy_update["open_ends"] is True
+        entry = core.bsplines(legacy_sketch)[0]
+        assert entry["periodic"] is False and isinstance(entry.get("knot"), dict)
+        legacy_shape = core.bspline_shape(legacy_sketch, 0)
+        assert legacy_shape is not None and not legacy_shape.isClosed()
+        legacy_box = legacy_shape.BoundBox
+        assert near(
+            max(legacy_box.XLength, legacy_box.YLength, legacy_box.ZLength),
+            8.0,
+            1e-4,
+        )
+    finally:
+        App.closeDocument(document.Name)
+
+
+def test_trimex_endpoint_only_handles_shared_ends_and_open_knot_bspline():
+    """One end point alone resolves one open element and refuses a shared end."""
+    document = App.newDocument("sketch3d_trimex_endpoint_only")
+    try:
+        sketch = core.create(document)
+        first = core.add_point(sketch, (0, 0, 0))
+        shared = core.add_point(sketch, (10, 0, 0))
+        last = core.add_point(sketch, (10, 10, 0))
+        core.add_segment(sketch, first, shared)
+        core.add_segment(sketch, shared, last)
+        free_end = core.trimex_info(sketch, points=[first])
+        assert free_end["ok"] and free_end["index"] == 0, free_end
+        assert free_end["endpoint"] == "start"
+        ambiguous = core.trimex_info(sketch, points=[shared])
+        assert not ambiguous["ok"], ambiguous
+        assert "more than one" in ambiguous["reason"].lower(), ambiguous
+        explicit = core.trimex_info(sketch, points=[shared], segments=[1])
+        assert explicit["ok"] and explicit["endpoint"] == "start", explicit
+
+        # An open knot is an open B-spline and works from its end point alone.
+        knot_sketch = core.create(document)
+        core.add_knot(knot_sketch, tightness=1.0, size=10.0, open_ends=True)
+        poles = core.bspline_poles(knot_sketch, 0)
+        knot_end = core.trimex_info(knot_sketch, points=[poles[-1]])
+        assert knot_end["ok"] and knot_end["kind"] == "BSpline", knot_end
+        assert knot_end["endpoint"] == "end"
+        preview = core.trimex_preview(
+            knot_sketch, points=[poles[-1]], amount=1.0
+        )
+        assert preview and len(preview[0]) >= 2
+        summary = core.trimex_apply(
+            knot_sketch, points=[poles[-1]], amount=1.0
+        )
+        assert summary["action"] == "Extended", summary
+        assert summary["kind"] == "BSpline", summary
+        assert abs(summary["length_after"] - summary["length_before"] - 1.0) < 1e-3
+    finally:
+        App.closeDocument(document.Name)
 
 
 sys.exit(main())

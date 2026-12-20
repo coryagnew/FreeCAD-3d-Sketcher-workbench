@@ -2,7 +2,7 @@
 
 Run with FreeCAD's own interpreter, which is the one that ships numpy:
 
-    "C:\\Program Files\\FreeCAD 1.2\\bin\\FreeCADCmd.exe" tests/test_core_math.py
+    "<FreeCAD install>/bin/FreeCADCmd.exe" tests/test_core_math.py
 
 or with any interpreter that has numpy (``python -m pytest`` works too, and
 ``python tests/test_core_math.py`` prints a short summary).
@@ -17,6 +17,7 @@ _PACKAGE = os.path.join(os.path.dirname(_HERE), "freecad", "Sketch3D")
 sys.path.insert(0, _PACKAGE)
 
 import geometry  # noqa: E402
+import helix  # noqa: E402
 import solver  # noqa: E402
 
 
@@ -65,6 +66,44 @@ def test_geometry():
 
     lines = geometry.grid_lines((0, 0, 0), normal, 10, 20)
     assert len(lines) == 6, len(lines)  # -10, 0, 10 in both directions
+
+    # Grids can leave the border and the two centre lines to their own lines,
+    # so no pair of lines shares a place on the plane.
+    inside = geometry.grid_lines((0, 0, 0), normal, 10, 20, skip_border=True)
+    assert len(inside) == 2, len(inside)  # only 0 in both directions
+    no_axes = geometry.grid_lines(
+        (0, 0, 0), normal, 10, 20, skip_border=True, skip_axis=True
+    )
+    assert len(no_axes) == 0, len(no_axes)
+    inner = geometry.grid_lines(
+        (0, 0, 0), normal, 10, 40, skip_border=True, skip_axis=True
+    )
+    assert len(inner) == 4, len(inner)  # -10 and 10 in both directions
+    for start, end in inner:
+        fixed = 0 if abs(start[0] - end[0]) < 1e-9 else 1
+        offset = start[fixed]
+        assert abs(offset) > 1e-9, (start, end)
+        assert abs(abs(offset) - 20.0) > 1e-9, (start, end)
+
+    # A spacing that does not divide the size, and the opposite normal, behave
+    # the same way: no line lands on the border or on an axis.
+    for face_normal in ((0, 0, -1), (0, 1, 0), (1, 0, 0)):
+        sparse = geometry.grid_lines(
+            (0, 0, 0), face_normal, 7, 30, skip_border=True, skip_axis=True
+        )
+        assert sparse, face_normal
+        for start, end in sparse:
+            delta = [end[axis] - start[axis] for axis in range(3)]
+            fixed = [axis for axis in range(3) if abs(delta[axis]) < 1e-9]
+            assert len(fixed) == 2, (start, end)
+            for axis in fixed:
+                value = start[axis]
+                if abs(value) <= 1e-9:
+                    # Only the plane normal may be zero; a centre grid line
+                    # along a world axis would be on that axis.
+                    assert abs(face_normal[axis]) > 0.5, (face_normal, start, end)
+                else:
+                    assert abs(abs(value) - 15.0) > 1e-9, (start, end)
 
 
 def test_arc_through_three_points():
@@ -310,6 +349,69 @@ def test_line_symmetry():
     assert report["broken"] == [0], report["broken"]
 
 
+def test_axis_symmetry():
+    """Two points are mirror images across a global axis through the origin."""
+    origin = (4.0, 5.0, 6.0)
+    locked = (3.0, 7.0, -2.0)
+    for axis_index in range(3):
+        expected = [2.0 * origin[index] - locked[index] for index in range(3)]
+        expected[axis_index] = locked[axis_index]
+        report = solver.solve(
+            [locked, (9.0, 9.0, 9.0)],
+            [],
+            [
+                {"type": "Lock", "refs": [0], "value": list(locked)},
+                {"type": "SymmetricAxis", "refs": [0, 1], "axis": axis_index},
+            ],
+            plane_origin=origin,
+        )
+        assert report["ok"], (axis_index, report)
+        mirrored = report["points"][1]
+        for axis in range(3):
+            assert close(mirrored[axis], expected[axis], 1e-6), (
+                axis_index,
+                mirrored,
+                expected,
+            )
+        # The locked point holds three coordinates; the mirror fixes the other
+        # point's three coordinates too, so nothing is left to move.
+        assert report["dof"] == 0, (axis_index, report["dof"])
+
+    # With no point locked, the pair keeps three degrees of freedom: it can
+    # move along the axis and orbit it in opposite positions.  The axis name
+    # is accepted as well as its number.
+    report = solver.solve(
+        [(2.0, 3.0, 4.0), (-1.0, 8.0, 2.0)],
+        [],
+        [{"type": "SymmetricAxis", "refs": [0, 1], "axis": "Y"}],
+        plane_origin=origin,
+    )
+    assert report["ok"], report
+    first, second = report["points"]
+    for index in range(3):
+        if index == 1:
+            assert close(first[index], second[index], 1e-6), (first, second)
+        else:
+            assert close(
+                (first[index] + second[index]) / 2.0, origin[index], 1e-6
+            ), (first, second)
+    assert report["dof"] == 3, report["dof"]
+
+    # Two locked points that are not mirror images are a conflict.
+    report = solver.solve(
+        [locked, (2.0, 8.0, -2.0)],
+        [],
+        [
+            {"type": "Lock", "refs": [0], "value": list(locked)},
+            {"type": "Lock", "refs": [1], "value": [2.0, 8.0, -2.0]},
+            {"type": "SymmetricAxis", "refs": [0, 1], "axis": 0},
+        ],
+        plane_origin=(0.0, 0.0, 0.0),
+    )
+    assert not report["ok"], report
+    assert 2 in [index for index, _residual in report["problems"]], report["problems"]
+
+
 def test_point_symmetry_reports_a_conflict():
     """Three locks that disagree with the symmetry are over-constrained."""
     points = [(0, 0, 0), (10, 0, 0), (9, 0, 0)]
@@ -352,6 +454,221 @@ def test_segment_constraints():
         geometry.unit(geometry.sub(report["points"][3], report["points"][2])),
     )
     assert close(geometry.length(cross), 0.0, 1e-6)
+
+
+def test_three_segments_can_have_one_length():
+    """An EqualLength row with three segments makes every length match."""
+    points = [
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 1, 0),
+        (4, 1, 0),
+        (0, 2, 0),
+        (7, 2, 0),
+    ]
+    segments = [0, 1, 2, 3, 4, 5]
+    constraints = [
+        {"type": "Lock", "refs": [0], "value": [0, 0, 0]},
+        {"type": "Lock", "refs": [2], "value": [0, 1, 0]},
+        {"type": "Lock", "refs": [4], "value": [0, 2, 0]},
+        {"type": "EqualLength", "refs": [0, 1, 2]},
+    ]
+    report = solver.solve(points, segments, constraints)
+    assert report["ok"], report
+    moved = report["points"]
+    lengths = [
+        geometry.length(geometry.sub(moved[end], moved[start]))
+        for start, end in ((0, 1), (2, 3), (4, 5))
+    ]
+    assert close(lengths[0], lengths[1], 1e-6), lengths
+    assert close(lengths[0], lengths[2], 1e-6), lengths
+    assert lengths[0] > 1.0, lengths
+    # Three equal lengths hold two conditions, one per segment after the first.
+    assert report["dof"] == 7, report["dof"]
+
+
+def test_a_multi_equal_length_with_a_zero_length_segment_is_reported():
+    """A segment of no length is reported instead of collapsing the rest."""
+    points = [
+        (0, 0, 0),
+        (10, 0, 0),
+        (0, 1, 0),
+        (0, 1, 0),
+        (0, 2, 0),
+        (5, 2, 0),
+    ]
+    report = solver.solve(
+        points, [0, 1, 2, 3, 4, 5], [{"type": "EqualLength", "refs": [0, 1, 2]}]
+    )
+    assert not report["ok"], report
+    assert report["broken"] == [0], report["broken"]
+    moved = report["points"]
+    first = geometry.length(geometry.sub(moved[1], moved[0]))
+    third = geometry.length(geometry.sub(moved[5], moved[4]))
+    assert close(first, 10.0, 1e-6), first
+    assert close(third, 5.0, 1e-6), third
+
+
+def test_arc_length_follows_the_drawn_arc():
+    """The sweep that sets an arc's length follows its middle point."""
+    points = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)]
+    length = solver.arc_length(points, (0, 1, 2))
+    assert length is not None and close(length, math.pi, 1e-6), length
+    # A major arc: start, through the left point, to the bottom, 3/4 turn.
+    major = [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0)]
+    length = solver.arc_length(major, (0, 1, 2))
+    assert length is not None and close(length, 1.5 * math.pi, 1e-6), length
+    # A flat arc has no curved length.
+    flat = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]
+    assert solver.arc_length(flat, (0, 1, 2)) is None
+
+
+def test_a_line_and_an_arc_can_have_one_length():
+    """An EqualLength row comparing a line and an arc matches curved length."""
+    points = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (0.0, 5.0, 0.0),
+        (1.0, 6.0, 0.0),
+        (2.0, 5.0, 0.0),
+    ]
+    segments = [0, 1]
+    arcs = [(2, 3, 4)]
+    constraints = [
+        {"type": "Lock", "refs": [0], "value": [0.0, 0.0, 0.0]},
+        {"type": "Lock", "refs": [1], "value": [10.0, 0.0, 0.0]},
+        {
+            "type": "EqualLength",
+            "refs": [0, 0],
+            "kinds": ["Segment", "Arc"],
+        },
+    ]
+    report = solver.solve(points, segments, constraints, arcs=arcs)
+    assert report["ok"], report
+    moved = report["points"]
+    line = geometry.length(geometry.sub(moved[1], moved[0]))
+    arc = solver.arc_length(moved, arcs[0])
+    assert arc is not None and arc > 0.1, arc
+    assert close(line, 10.0, 1e-6), line
+    assert close(line, arc, 1e-6), (line, arc)
+    assert report["dof"] == 8, report["dof"]
+
+
+def test_a_line_an_arc_and_a_circle_can_have_one_length():
+    """A circle's circumference joins a line and an arc in EqualLength."""
+    points = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (0.0, 5.0, 0.0),
+        (1.0, 6.0, 0.0),
+        (2.0, 5.0, 0.0),
+        (20.0, 0.0, 0.0),
+        (21.0, 0.0, 0.0),
+    ]
+    segments = [0, 1]
+    arcs = [(2, 3, 4)]
+    circles = [(5, 6, (0.0, 0.0, 1.0))]
+    constraints = [
+        {"type": "Lock", "refs": [0], "value": [0.0, 0.0, 0.0]},
+        {"type": "Lock", "refs": [1], "value": [10.0, 0.0, 0.0]},
+        {
+            "type": "EqualLength",
+            "refs": [0, 0, 0],
+            "kinds": ["Segment", "Arc", "Circle"],
+        },
+    ]
+    report = solver.solve(
+        points, segments, constraints, arcs=arcs, circles=circles
+    )
+    assert report["ok"], report
+    moved = report["points"]
+    line = geometry.length(geometry.sub(moved[1], moved[0]))
+    arc = solver.arc_length(moved, arcs[0])
+    radius = solver.circle_radius(moved, (5, 6), (0.0, 0.0, 1.0))
+    assert arc is not None and radius is not None, (arc, radius)
+    circle = 2.0 * math.pi * radius
+    assert close(line, 10.0, 1e-6), line
+    assert close(line, arc, 1e-6), (line, arc)
+    assert close(line, circle, 1e-6), (line, circle)
+    assert report["dof"] == 13, report["dof"]
+
+
+def test_a_multi_equal_length_reports_a_flat_arc_or_circle_without_radius():
+    """A flat arc or a rim on its centre gives EqualLength no length."""
+    points = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (0.0, 5.0, 0.0),
+        (1.0, 5.0, 0.0),
+        (2.0, 5.0, 0.0),
+    ]
+    report = solver.solve(
+        points,
+        [0, 1],
+        [
+            {
+                "type": "EqualLength",
+                "refs": [0, 0],
+                "kinds": ["Segment", "Arc"],
+            }
+        ],
+        arcs=[(2, 3, 4)],
+    )
+    assert not report["ok"], report
+    assert report["broken"] == [0], report["broken"]
+    assert report["problems"] == [], report["problems"]
+    moved = report["points"]
+    assert close(
+        geometry.length(geometry.sub(moved[1], moved[0])), 10.0, 1e-6
+    ), moved
+
+    # A circle whose rim point sits on its centre has no length either.
+    points = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (20.0, 0.0, 0.0),
+        (20.0, 0.0, 0.0),
+    ]
+    report = solver.solve(
+        points,
+        [0, 1],
+        [
+            {
+                "type": "EqualLength",
+                "refs": [0, 0],
+                "kinds": ["Segment", "Circle"],
+            }
+        ],
+        circles=[(2, 3, (0.0, 0.0, 1.0))],
+    )
+    assert not report["ok"], report
+    assert report["broken"] == [0], report["broken"]
+    assert report["problems"] == [], report["problems"]
+
+
+def test_a_line_and_an_arc_sharing_both_ends_have_no_equal_length():
+    """A chord can never equal the curved length over the same two ends."""
+    points = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (1.0, 1.0, 0.0)]
+    segments = [0, 1]
+    arcs = [(0, 2, 1)]
+    report = solver.solve(
+        points,
+        segments,
+        [
+            {
+                "type": "EqualLength",
+                "refs": [0, 0],
+                "kinds": ["Segment", "Arc"],
+            }
+        ],
+        arcs=arcs,
+    )
+    assert not report["ok"], report
+    assert report["broken"] == [0], report["broken"]
+    assert report["problems"] == [], report["problems"]
+    moved = report["points"]
+    arc = solver.arc_length(moved, arcs[0])
+    assert arc is not None and close(arc, math.pi, 1e-6), arc
 
 
 def test_two_lines_can_be_made_collinear():
@@ -519,6 +836,75 @@ def test_an_equal_radius_without_a_radius_is_reported():
     assert report["ok"], report
     assert report["broken"] == [], report["broken"]
     assert report["dof"] == 6, report["dof"]
+
+
+def test_three_arcs_and_circles_can_have_one_radius():
+    """An EqualRadius row with three elements makes every radius match."""
+    points = [
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (13.0, 3.0, 0.0),
+        (16.0, 0.0, 0.0),
+        (30.0, 0.0, 0.0),
+        (35.0, 0.0, 0.0),
+    ]
+    arcs = [(0, 1, 2), (3, 4, 5)]
+    circles = [(6, 7, (0.0, 0.0, 1.0))]
+    report = solver.solve(
+        points,
+        [],
+        [
+            {
+                "type": "EqualRadius",
+                "refs": [0, 0, 1],
+                "kinds": ["Arc", "Circle", "Arc"],
+            }
+        ],
+        arcs=arcs,
+        circles=circles,
+    )
+    assert report["ok"], report
+    moved = report["points"]
+    radii = [
+        solver.arc_radius(moved, arcs[0]),
+        solver.circle_radius(moved, (6, 7), (0.0, 0.0, 1.0)),
+        solver.arc_radius(moved, arcs[1]),
+    ]
+    assert all(radius is not None and radius > 0.1 for radius in radii), radii
+    assert close(radii[0], radii[1], 1e-6), radii
+    assert close(radii[0], radii[2], 1e-6), radii
+    # Eight free points give 24 coordinates; two equalities leave 22.
+    assert report["dof"] == 22, report["dof"]
+
+
+def test_a_multi_equal_radius_reports_a_flat_arc():
+    """A flat arc among three equal elements is reported, not passed."""
+    points = [
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (2.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (20.0, 0.0, 0.0),
+        (30.0, 0.0, 0.0),
+        (40.0, 0.0, 0.0),
+    ]
+    report = solver.solve(
+        points,
+        [],
+        [
+            {
+                "type": "EqualRadius",
+                "refs": [0, 0, 1],
+                "kinds": ["Arc", "Circle", "Circle"],
+            }
+        ],
+        arcs=[(0, 1, 2)],
+        circles=[(3, 4, (0.0, 0.0, 1.0)), (5, 6, (0.0, 0.0, 1.0))],
+    )
+    assert not report["ok"], report
+    assert report["broken"] == [0], report["broken"]
 
 
 def _line_gap(points, first, second):
@@ -1153,6 +1539,20 @@ def test_dangling_reference_is_ignored():
     ]
     report = solver.solve(points, [], constraints)
     assert report["ok"], report
+
+
+def test_a_malformed_segment_endpoint_does_not_break_the_solve():
+    """An out-of-range segment end must not make the solver index past a point."""
+    points = [(0.0, 0.0, 0.0), (5.0, 0.0, 0.0)]
+    report = solver.solve(
+        points,
+        [0, 5],
+        [{"type": "Coincident", "refs": [0, 1]}],
+    )
+    assert report["ok"], report
+    assert report["problems"] == [], report["problems"]
+    assert report["max_residual"] < 1e-6, report["max_residual"]
+    assert math.dist(report["points"][0], report["points"][1]) < 1e-6, report["points"]
 
 
 def test_a_lock_can_pin_a_whole_segment():
@@ -2347,6 +2747,34 @@ def test_the_nearest_polyline_wins_within_the_tolerance():
     )
 
 
+def test_a_screen_box_tells_containment_from_touching():
+    rect = (0.0, 0.0, 10.0, 10.0)
+    assert geometry.point_in_rect((5.0, 5.0), rect)
+    # The boundary counts as inside.
+    assert geometry.point_in_rect((0.0, 10.0), rect)
+    assert not geometry.point_in_rect((-0.1, 5.0), rect)
+    assert geometry.polyline_contained_in_rect([(1.0, 1.0), (9.0, 9.0)], rect)
+    assert not geometry.polyline_contained_in_rect([(1.0, 1.0), (11.0, 1.0)], rect)
+    assert not geometry.polyline_contained_in_rect([], rect)
+    assert not geometry.polyline_contained_in_rect([None, (1.0, 1.0)], rect)
+
+    # A segment through the box, one on its edge and one touching a corner.
+    assert geometry.segment_touches_rect((-5.0, 5.0), (15.0, 5.0), rect)
+    assert geometry.segment_touches_rect((0.0, 10.0), (10.0, 10.0), rect)
+    assert geometry.segment_touches_rect((10.0, 10.0), (20.0, 20.0), rect)
+    assert not geometry.segment_touches_rect((-5.0, 15.0), (15.0, 15.0), rect)
+    assert not geometry.segment_touches_rect((11.0, 0.0), (11.0, 10.0), rect)
+
+    # A polyline can enter the box even when all of its vertices are outside.
+    assert geometry.polyline_touches_rect(
+        [(-5.0, 5.0), (5.0, 5.0), (5.0, 15.0)], rect
+    )
+    assert geometry.polyline_touches_rect([None, (0.0, 5.0), (20.0, 5.0)], rect)
+    assert not geometry.polyline_touches_rect(
+        [None, (-5.0, 5.0), (-5.0, 15.0)], rect
+    )
+
+
 def test_a_circle_polyline_closes_on_itself():
     loop = geometry.circle_polyline((1.0, 2.0, 3.0), (0.0, 0.0, 1.0), 8.0)
     assert len(loop) > 8, len(loop)
@@ -2816,6 +3244,54 @@ def test_one_constraint_is_checked_for_redundancy():
     )
 
 
+def test_a_degenerate_placement_does_not_hide_a_real_constraint():
+    """A row that only looks dependent because points line up is kept."""
+    points = [(0.0, 0.0, 0.0), (3.0, 4.0, 1.0), (3.0, 4.0, 9.0)]
+    constraints = [
+        {"type": "Lock", "refs": [0], "value": [0.0, 0.0, 0.0]},
+        {"type": "Distance", "refs": [0, 1], "value": 10.0},
+        {"type": "AlignZ", "refs": [0, 1]},
+        {"type": "OnPlane", "refs": [2]},
+        {"type": "Distance", "refs": [1, 2], "value": 6.0},
+    ]
+    assert not solver.constraint_adds_nothing(points, [], constraints, 4)
+    assert solver.redundant_constraints(points, [], constraints) == []
+
+
+def test_fixed_points_are_the_points_no_free_direction_moves():
+    """The null space says which points the constraints hold in place."""
+    points = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+    segments = [0, 1]
+    constraints = [
+        {"type": "Lock", "refs": [0], "value": [0.0, 0.0, 0.0]},
+        {"type": "Distance", "refs": [0, 1], "value": 10.0},
+        {"type": "Coincident", "refs": [2, 0]},
+    ]
+    fixed = solver.fixed_points(points, segments, constraints)
+    assert fixed == {0, 2}, fixed
+    # No constraints, no fixed point.
+    assert solver.fixed_points(points, segments, []) == set()
+    # A point tied to the fixed origin is held just as a Locked one is.
+    held = solver.fixed_points(
+        [(3.0, 4.0, 5.0)],
+        [],
+        [{"type": "Coincident", "refs": [0, solver.ORIGIN]}],
+        plane_origin=(0.0, 0.0, 0.0),
+    )
+    assert held == {0}, held
+    # One plane-distance row holds each coordinate.
+    planes = solver.fixed_points(
+        [(3.0, 4.0, 5.0)],
+        [],
+        [
+            {"type": "PlaneDistanceXY", "refs": [0], "value": 5.0},
+            {"type": "PlaneDistanceXZ", "refs": [0], "value": 4.0},
+            {"type": "PlaneDistanceYZ", "refs": [0], "value": 3.0},
+        ],
+    )
+    assert planes == {0}, planes
+
+
 def test_an_axis_row_that_a_lock_holds_is_redundant():
     """A row with a permanently zero part still repeats what a Lock holds."""
     points = [(3.0, 4.0, 5.0)]
@@ -2905,6 +3381,1023 @@ def test_a_sketch_that_cannot_settle_stops_early():
         15,
         16,
     ], report["problems"]
+
+
+def test_helix_validation_and_clocking():
+    params = helix.validate_parameters(
+        "path", "Right", 20.0, "Average", 10.0, 10.0, "Free", "Free"
+    )
+    assert params["pitch"] == 20.0 and params["start_radius"] == 10.0
+    for args in (
+        ("path", "Right", 0.0, "Average", 10.0, 10.0, "Free", "Free"),
+        ("path", "Right", 20.0, "Average", 0.0, 0.0, "Free", "Free"),
+        ("path", "Right", 20.0, "Average", -1.0, 5.0, "Free", "Free"),
+        ("path", "Right", 20.0, "Average", 10.0, 10.0, "Continuous", "Continuous"),
+        ("spiral", "Right", 5.0, "Average", 5.0, 5.0, "Free", "Free"),
+        ("spiral", "Right", 5.0, "Average", 0.0, 0.0, "Free", "Free"),
+        ("spiral", "Right", 0.0, "Average", 5.0, 25.0, "Free", "Free"),
+        ("path", "Sideways", 20.0, "Average", 10.0, 10.0, "Free", "Free"),
+    ):
+        try:
+            helix.validate_parameters(*args)
+        except helix.HelixError:
+            pass
+        else:
+            raise AssertionError("accepted invalid helix values: {}".format(args))
+    continuous = helix.validate_parameters(
+        "path", "Right", 20.0, "Average", 10.0, 10.0, "Continuous", "Free"
+    )
+    assert continuous["start_radius"] == 0.0, continuous
+
+    # 12 o'clock is world up across the travel direction; clock increases
+    # clockwise looking along that direction.
+    assert close(helix.path_clock_angle((0, 0, 1), (1, 0, 0)), 0.0)
+    assert close(helix.path_clock_angle((0, -1, 0), (1, 0, 0)), 90.0)
+    assert close(helix.path_clock_angle((0, 0, -1), (1, 0, 0)), 180.0)
+    assert close(helix.plane_clock_angle((1, 0, 0), (0, 0, 1), (0, 1, 0)), 270.0)
+    assert close(helix.plane_clock_angle((1, 0, 0), (0, 0, -1), (0, 1, 0)), 90.0)
+    assert helix.spiral_clock_sign("Right") == -1.0
+    assert helix.spiral_clock_sign("Left") == 1.0
+    # In the view along the spiral normal, 90 degrees is 3 o'clock on screen.
+    direction = helix.plane_clock_direction((0, 0, -1), (0, 1, 0), 90.0)
+    assert close(direction[0], 1.0) and close(direction[1], 0.0), direction
+    right_quarter = helix.spiral_points(
+        (0, 0, 0), (0, 0, -1), (0, 1, 0), "Right", 0.25, 0.0, 5.0, 5.0
+    )
+    assert close(right_quarter[-1][0], -5.0) and close(right_quarter[-1][1], 0.0), (
+        right_quarter[-1]
+    )
+    left_quarter = helix.spiral_points(
+        (0, 0, 0), (0, 0, -1), (0, 1, 0), "Left", 0.25, 0.0, 5.0, 5.0
+    )
+    assert close(left_quarter[-1][0], 5.0) and close(left_quarter[-1][1], 0.0), (
+        left_quarter[-1]
+    )
+
+
+def test_helix_path_and_spiral_geometry():
+    points = [(0, 0, 0), (100, 0, 0)]
+    path = helix.path_from_pieces(points, [(0, 1)], [], [["Segment", 0, False]])
+    assert path is not None and close(path.total_length, 100.0)
+    turns, warning = helix.solve_turns_for_pitch(
+        path, 20.0, "Average", "Right", 0.0, 10.0, 10.0, "Free", "Free"
+    )
+    assert warning == "" and close(turns, 5.0, 1e-6), (turns, warning)
+    curve = helix.path_helix_points(
+        path, "Right", turns, 0.0, 10.0, 10.0, "Free", "Free"
+    )
+    assert len(curve) >= 100
+    assert close(curve[0][0], 0.0) and close(curve[0][2], 10.0), curve[0]
+    assert close(curve[-1][0], 100.0) and close(curve[-1][2], 10.0), curve[-1]
+    for point in curve:
+        assert close(math.hypot(point[1], point[2]), 10.0, 1e-6), point
+
+    # A semicircular arc path keeps its true length and ends on the path ends.
+    arc_points = [(0, 0, 0), (50, 50, 0), (100, 0, 0)]
+    arc_path = helix.path_from_pieces(
+        arc_points, [], [(0, 1, 2)], [["Arc", 0, False]]
+    )
+    assert arc_path is not None
+    assert close(arc_path.total_length, math.pi * 50.0, 1e-6), arc_path.total_length
+    arc_curve = helix.path_helix_points(
+        arc_path, "Right", 3.0, 0.0, 5.0, 5.0, "Free", "Free"
+    )
+    assert close(arc_curve[0][0], 0.0) and close(arc_curve[0][2], 5.0), arc_curve[0]
+    assert close(arc_curve[-1][0], 100.0) and close(arc_curve[-1][2], 5.0), arc_curve[-1]
+
+    spiral = helix.spiral_points(
+        (0, 0, 0), (0, 0, 1), (0, 1, 0), "Right", 4.0, 0.0, 5.0, 25.0
+    )
+    assert close(spiral[0][0], 0.0) and close(spiral[0][1], 5.0), spiral[0]
+    assert close(spiral[-1][0], 0.0) and close(spiral[-1][1], 25.0), spiral[-1]
+    for point in spiral:
+        assert close(point[2], 0.0, 1e-9), point
+
+
+def test_helix_pitch_modes_and_end_conditions():
+    bent = helix.path_from_pieces(
+        [(0, 0, 0), (100, 0, 0), (100, 100, 0)],
+        [(0, 1), (1, 2)],
+        [],
+        [["Segment", 0, False], ["Segment", 1, False]],
+    )
+    for mode in ("Average", "Minimum", "Maximum"):
+        turns, warning = helix.solve_turns_for_pitch(
+            bent, 15.0, mode, "Right", 0.0, 5.0, 5.0, "Free", "Free"
+        )
+        assert warning == "", warning
+        assert 1.0 <= turns <= helix.MAX_TURNS, turns
+        stats = helix.path_gap_stats(
+            bent, "Right", turns, 0.0, 5.0, 5.0, "Free", "Free"
+        )
+        assert close(stats[mode], 15.0, 1e-3), (mode, stats)
+
+    straight = helix.path_from_pieces(
+        [(0, 0, 0), (100, 0, 0)], [(0, 1)], [], [["Segment", 0, False]]
+    )
+    stats = helix.path_gap_stats(
+        straight, "Right", 5.0, 0.0, 10.0, 10.0, "Free", "Free"
+    )
+    for mode in ("Average", "Minimum", "Maximum"):
+        assert close(stats[mode], 20.0, 1e-6), (mode, stats)
+
+    parallel = helix.path_helix_points(
+        straight, "Right", 5.0, 0.0, 10.0, 10.0, "Free", "Parallel"
+    )
+    end = parallel[-1]
+    assert close(math.hypot(end[1], end[2]), 10.0, 1e-6), end
+    previous = parallel[-2]
+    step = geometry.sub(end, previous)
+    assert abs(step[1]) + abs(step[2]) < 0.05 * abs(step[0]), step
+    continuous = helix.path_helix_points(
+        straight, "Right", 5.0, 0.0, 10.0, 0.0, "Free", "Continuous"
+    )
+    end = continuous[-1]
+    assert close(end[1], 0.0, 1e-6) and close(end[2], 0.0, 1e-6), end
+
+    arc_path = helix.path_from_pieces(
+        [(0, 0, 0), (50, 50, 0), (100, 0, 0)], [], [(0, 1, 2)], [["Arc", 0, False]]
+    )
+    warning = helix.path_radius_warning(arc_path, 60.0, 5.0, "Free", "Free")
+    assert "bend radius" in warning, warning
+
+
+def test_helix_pitch_modes_stay_accurate_on_bent_eased_paths():
+    bent = helix.path_from_pieces(
+        [(0, 0, 0), (100, 0, 0), (100, 100, 0)],
+        [(0, 1), (1, 2)],
+        [],
+        [["Segment", 0, False], ["Segment", 1, False]],
+    )
+    cases = (
+        ("Free", "Parallel", "Minimum", 10.0, 10.0, 5.0),
+        ("Continuous", "Free", "Minimum", 0.0, 10.0, 2.0),
+        ("Free", "Parallel", "Average", 10.0, 10.0, 5.0),
+        ("Free", "Free", "Maximum", 10.0, 10.0, 15.0),
+    )
+    for start_condition, end_condition, mode, start_radius, end_radius, pitch in cases:
+        turns, warning = helix.solve_turns_for_pitch(
+            bent,
+            pitch,
+            mode,
+            "Right",
+            0.0,
+            start_radius,
+            end_radius,
+            start_condition,
+            end_condition,
+        )
+        assert warning == "", (mode, warning)
+        assert 1.0 <= turns <= helix.MAX_TURNS, (mode, turns)
+        stats = helix.path_gap_stats(
+            bent,
+            "Right",
+            turns,
+            0.0,
+            start_radius,
+            end_radius,
+            start_condition,
+            end_condition,
+        )
+        error = abs(stats[mode] - pitch)
+        assert error <= 2e-4 * max(1.0, pitch), (
+            mode,
+            start_condition,
+            end_condition,
+            turns,
+            stats,
+        )
+
+    # A view-rolled flat spiral keeps its 12 o'clock at the top of the view.
+    reference = helix.plane_reference((0, 0, -1), (1, 0, 0))
+    assert close(reference[0], 1.0) and close(reference[1], 0.0), reference
+    reference = helix.plane_reference((0, 0, 1), (0, 1, 0))
+    assert close(reference[0], 0.0) and close(reference[1], 1.0), reference
+
+
+def test_helix_continuous_across_bent_path():
+    eps = 1e-5
+
+    def assert_continuous(path, joint, start_phase):
+        initial_normal = helix.canonical_normal(path.start_tangent)
+        left = path.sample(joint - eps, initial_normal)
+        right = path.sample(joint + eps, initial_normal)
+        at_joint = path.sample(joint, initial_normal)
+        for index in (2, 3):
+            step = geometry.length(geometry.sub(left[index], right[index]))
+            assert step < 1e-4, (index, step, left[index], right[index])
+            to_joint = geometry.length(geometry.sub(left[index], at_joint[index]))
+            assert to_joint < 1e-4, (index, to_joint)
+
+        def helix_point(distance):
+            return helix.path_helix_point(
+                path,
+                distance / path.total_length,
+                "Right",
+                5.0,
+                start_phase,
+                5.0,
+                5.0,
+                "Free",
+                "Free",
+                initial_normal,
+            )
+
+        before = helix_point(joint - eps)
+        after = helix_point(joint + eps)
+        middle = helix_point(joint)
+        for pair in ((before, after), (before, middle), (after, middle)):
+            assert geometry.length(geometry.sub(*pair)) < 1e-3, (pair, joint)
+        return initial_normal
+
+    def assert_vector(vector, expected):
+        assert all(close(a, b) for a, b in zip(vector, expected)), vector
+
+    # A planar right-angle bend: frame, binormal and helix point stay continuous.
+    bent = helix.path_from_pieces(
+        [(0, 0, 0), (100, 0, 0), (100, 100, 0)],
+        [(0, 1), (1, 2)],
+        [],
+        [["Segment", 0, False], ["Segment", 1, False]],
+    )
+    assert bent is not None
+    initial_normal = assert_continuous(bent, 100.0, math.pi / 2.0)
+    # Away from the corner blend, each straight piece keeps its exact frame.
+    far_start = bent.sample(50.0, initial_normal)
+    assert close(far_start[0][0], 50.0) and close(far_start[0][1], 0.0), far_start
+    assert_vector(far_start[2], (0.0, 0.0, 1.0))
+    assert_vector(far_start[3], (0.0, -1.0, 0.0))
+    far_end = bent.sample(170.0, initial_normal)
+    assert close(far_end[0][0], 100.0) and close(far_end[0][1], 70.0), far_end
+    assert_vector(far_end[2], (0.0, 0.0, 1.0))
+    assert_vector(far_end[3], (1.0, 0.0, 0.0))
+
+    # A non-planar bend turns the normal as well as the binormal.
+    skew = helix.path_from_pieces(
+        [(0, 0, 0), (100, 0, 0), (100, 100, 100)],
+        [(0, 1), (1, 2)],
+        [],
+        [["Segment", 0, False], ["Segment", 1, False]],
+    )
+    assert skew is not None
+    assert_continuous(skew, 100.0, 0.4)
+
+    # A sharp segment-to-arc corner stays continuous and leaves the arc exact
+    # away from the blend window.
+    arc_bend = helix.path_from_pieces(
+        [(0, 0, 0), (50, 0, 0), (75, 25, 0), (100, 0, 0), (100, -50, 0)],
+        [(0, 1), (3, 4)],
+        [(1, 2, 3)],
+        [
+            ["Segment", 0, False],
+            ["Arc", 0, False],
+            ["Segment", 1, False],
+        ],
+    )
+    assert arc_bend is not None
+    arc_initial = assert_continuous(arc_bend, 50.0, math.pi / 2.0)
+    arc_length = math.pi * 25.0
+    centre = (75.0, 0.0, 0.0)
+    for fraction in (0.5, 0.75, 0.9):
+        position, tangent, normal, binormal = arc_bend.sample(
+            50.0 + fraction * arc_length, arc_initial
+        )
+        assert close(
+            geometry.length(geometry.sub(position, centre)), 25.0, 1e-6
+        ), position
+        assert close(geometry.dot(normal, tangent), 0.0, 1e-9), (normal, tangent)
+        assert close(geometry.dot(binormal, tangent), 0.0, 1e-9), (binormal, tangent)
+        assert close(geometry.length(normal), 1.0, 1e-9), normal
+        assert close(geometry.length(binormal), 1.0, 1e-9), binormal
+
+
+def test_helix_order_path_refs():
+    points = [(0, 0, 0), (10, 0, 0), (20, 0, 0), (20, 10, 0)]
+    segments = [(0, 1), (2, 1), (2, 3)]
+    refs = helix.order_path_refs(points, segments, [], [1, 0, 2], [])
+    assert refs == [
+        ["Segment", 0, False],
+        ["Segment", 1, True],
+        ["Segment", 2, False],
+    ], refs
+    for selected, message in (
+        ([], "contiguous"),
+        ([0, 2], "disconnected"),
+    ):
+        try:
+            helix.order_path_refs(points, segments, [], selected, [])
+        except helix.HelixError as error:
+            assert message in str(error).lower(), str(error)
+        else:
+            raise AssertionError("accepted bad path selection {}".format(selected))
+    loop_points = [(0, 0, 0), (10, 0, 0), (10, 10, 0)]
+    loop_segments = [(0, 1), (1, 2), (2, 0)]
+    loop_refs = helix.order_path_refs(
+        loop_points, loop_segments, [], [0, 1, 2], []
+    )
+    assert loop_refs == [
+        ["Segment", 0, False],
+        ["Segment", 1, False],
+        ["Segment", 2, False],
+    ], loop_refs
+    loop_path = helix.path_from_pieces(
+        loop_points, loop_segments, [], loop_refs
+    )
+    assert loop_path is not None and loop_path.closed, loop_path
+    branch_points = [(0, 0, 0), (10, 0, 0), (20, 0, 0), (10, 10, 0)]
+    branch_segments = [(0, 1), (1, 2), (1, 3)]
+    try:
+        helix.order_path_refs(branch_points, branch_segments, [], [0, 1, 2], [])
+    except helix.HelixError as error:
+        assert "branch" in str(error).lower(), str(error)
+    else:
+        raise AssertionError("accepted a branching path")
+
+
+def test_clock_angle_solver_holds_direction():
+    points = [(0, 0, 0), (100, 0, 0), (0, 0, 5), (100, 0, 5)]
+    segments = [0, 1, 0, 2, 1, 3]
+    constraints = [
+        {
+            "type": "ClockAngle",
+            "refs": [1],
+            "value": 90.0,
+            "path_kind": "Segment",
+            "path_ref": 0,
+            "path_end": 0,
+            "path_sign": 1,
+        }
+    ]
+    report = solver.solve(points, segments, constraints)
+    assert report["ok"], report
+    helper = report["points"][2]
+    assert helper[1] < 0.0 and abs(helper[2]) < 1e-4, helper
+
+
+def test_a_grouped_rectangle_turns_to_an_angle_with_a_free_segment():
+    """An angle opener that moves grouped points must fall back to full coordinates."""
+    # Points 0..3 form a rigid rectangle (the hidden RigidGroup row below);
+    # points 4..5 form a separate free segment.  Both start along +X, so the
+    # 90 degree Angle row has no slope at that flat spot.  The opener nudges
+    # one edge, which breaks the group unless the reduced solve lets go.
+    points = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (0.0, 5.0, 0.0),
+        (10.0, 5.0, 0.0),
+        (0.0, 10.0, 0.0),
+        (10.0, 10.0, 0.0),
+    ]
+    segments = [
+        0, 1,
+        1, 3,
+        3, 2,
+        2, 0,
+        4, 5,
+    ]
+    group = {
+        "type": "RigidGroup",
+        "group_id": 1,
+        "group": True,
+        "dimension": 2,
+        "anchors": [0, 1, 2],
+        "frame": [10.0, 5.0, 0.0],
+        "members": [[3, [1.0, 1.0]]],
+        "normals": [],
+    }
+    report = solver.solve(
+        points,
+        segments,
+        [group, {"type": "Angle", "refs": [4, 0], "value": 90.0}],
+    )
+    assert report["ok"], report
+    assert report["problems"] == [], report["problems"]
+    assert report["max_residual"] < 1e-6, report["max_residual"]
+
+    moved = report["points"]
+    for first, second in (
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 2),
+        (1, 3),
+        (2, 3),
+    ):
+        before = math.dist(points[first], points[second])
+        after = math.dist(moved[first], moved[second])
+        assert close(after, before, 1e-5), (first, second, after)
+    edge = [moved[1][axis] - moved[0][axis] for axis in range(3)]
+    free = [moved[5][axis] - moved[4][axis] for axis in range(3)]
+    free_length = math.sqrt(sum(value * value for value in free))
+    assert free_length > 1.0, free_length
+    dot = sum(edge[axis] * free[axis] for axis in range(3))
+    span = math.sqrt(sum(value * value for value in edge))
+    assert abs(dot) <= 1e-5 * max(1.0, span * free_length), (edge, free)
+
+
+def test_ellipse_axes_and_polyline():
+    """Conjugate radii become orthogonal principal axes of the same ellipse."""
+    u = (4.0, 0.0, 0.0)
+    v = (2.0, 3.0, 0.0)
+    axes = geometry.ellipse_axes(u, v)
+    assert axes is not None
+    assert close(geometry.length(axes["major"]), axes["major_radius"])
+    assert close(geometry.length(axes["minor"]), axes["minor_radius"])
+    assert close(geometry.dot(axes["major"], axes["minor"]), 0.0, 1e-6)
+    assert axes["major_radius"] >= axes["minor_radius"]
+    assert close(
+        axes["major_radius"] * axes["minor_radius"],
+        geometry.length(geometry.cross(u, v)),
+        1e-6,
+    )
+    assert close(
+        axes["major_radius"] ** 2 + axes["minor_radius"] ** 2,
+        geometry.dot(u, u) + geometry.dot(v, v),
+        1e-6,
+    )
+    curve = geometry.ellipse_polyline((1.0, 2.0, 0.0), u, v)
+    assert curve is not None and len(curve) > 20
+    assert close(geometry.length(geometry.sub(curve[0], curve[-1])), 0.0, 1e-9)
+    # A linear image of a circle is an ellipse; the drawn samples stay on it.
+    sample = geometry.ellipse_polyline((0.0, 0.0, 0.0), (8.0, 0.0, 0.0), (0.0, 4.0, 0.0))
+    assert sample is not None and close(sample[0][0], 8.0)
+    assert geometry.ellipse_axes((1.0, 0.0, 0.0), (2.0, 0.0, 0.0)) is None
+    assert geometry.ellipse_polyline((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)) is None
+
+
+def test_closed_helix_path_math():
+    points = [(0, 0, 0), (100, 0, 0), (100, 100, 0), (0, 100, 0)]
+    segments = [(0, 1), (1, 2), (2, 3), (3, 0)]
+    refs = helix.order_path_refs(points, segments, [], range(4), [])
+    path = helix.path_from_pieces(points, segments, [], refs)
+    assert path is not None and path.closed
+    assert close(path.total_length, 400.0)
+    curves = {}
+    for hand in ("Right", "Left"):
+        assert close(
+            helix.path_closed_turn_fraction(path, hand, 0.0), 0.0, 1e-9
+        )
+        counts = helix.closed_turn_counts(path, hand, 0.0)
+        assert counts[0] == 2.0 and counts[-1] == helix.MAX_TURNS, counts[:3]
+        turns, effective, warning = helix.solve_closed_turns_for_pitch(
+            path, 200.0, "Average", hand, 0.0, 10.0, 10.0, "Free", "Free"
+        )
+        assert "locked" in warning.lower(), warning
+        assert 2.0 <= turns <= helix.MAX_TURNS, turns
+        assert close(turns, round(turns), 1e-9), turns
+        stats = helix.path_gap_stats(
+            path, hand, turns, 0.0, 10.0, 10.0, "Free", "Free"
+        )
+        assert close(stats["Average"], effective, 1e-9)
+        curve = helix.path_helix_points(
+            path, hand, turns, 0.0, 10.0, 10.0, "Free", "Free"
+        )
+        assert math.dist(curve[0], curve[-1]) < 1e-6
+        curves[hand] = helix.path_helix_points(
+            path, hand, 2.0, 0.0, 10.0, 10.0, "Free", "Free"
+        )
+        assert math.dist(curves[hand][0], curves[hand][-1]) < 1e-6
+    assert len(curves["Right"]) == len(curves["Left"])
+    assert math.dist(curves["Right"][8], curves["Left"][8]) > 1.0
+
+    def assert_sharp_circuit(circuit_points, circuit_segments, hand, clock):
+        circuit_refs = helix.order_path_refs(
+            circuit_points, circuit_segments, [], range(len(circuit_segments)), []
+        )
+        circuit = helix.path_from_pieces(
+            circuit_points, circuit_segments, [], circuit_refs
+        )
+        assert circuit is not None and circuit.closed and circuit.sharp_seam
+        turns, _effective, _warning = helix.solve_closed_turns_for_pitch(
+            circuit,
+            100.0,
+            "Average",
+            hand,
+            math.radians(clock),
+            5.0,
+            5.0,
+            "Free",
+            "Free",
+            circuit.seam_normal,
+        )
+        curve = helix.path_helix_points(
+            circuit,
+            hand,
+            turns,
+            math.radians(clock),
+            5.0,
+            5.0,
+            "Free",
+            "Free",
+            circuit.seam_normal,
+        )
+        assert math.dist(curve[0], curve[-1]) < 1e-6, (hand, clock, turns)
+
+    assert_sharp_circuit(points, segments, "Right", 90.0)
+    assert_sharp_circuit(points, segments, "Left", 45.0)
+    vertical_points = [(0, 0, 0), (100, 0, 0), (100, 0, 100), (0, 0, 100)]
+    for hand in ("Right", "Left"):
+        for clock in (0.0, 45.0):
+            assert_sharp_circuit(vertical_points, segments, hand, clock)
+    skew_points = [(0, 0, 0), (100, 0, 0), (100, 0, 100), (0, 40, 100)]
+    for hand in ("Right", "Left"):
+        assert_sharp_circuit(skew_points, segments, hand, 0.0)
+        assert_sharp_circuit(skew_points, segments, hand, 45.0)
+
+    circle_points = [(50, 0, 0), (0, 50, 0), (-50, 0, 0), (0, -50, 0)]
+    arcs = [(0, 1, 2), (2, 3, 0)]
+    circle_refs = helix.order_path_refs(
+        circle_points, [], arcs, [], [0, 1]
+    )
+    circle_path = helix.path_from_pieces(
+        circle_points, [], arcs, circle_refs
+    )
+    assert circle_path is not None and circle_path.closed
+    assert close(circle_path.total_length, math.pi * 100.0, 1e-6)
+    for hand in ("Right", "Left"):
+        assert close(
+            helix.path_closed_turn_fraction(circle_path, hand, 0.0), 0.0, 1e-9
+        )
+        turns, _effective, warning = helix.solve_closed_turns_for_pitch(
+            circle_path, 20.0, "Average", hand, 0.0, 5.0, 5.0, "Free", "Free"
+        )
+        assert close(turns, round(turns), 1e-9) and "locked" in warning.lower()
+        curve = helix.path_helix_points(
+            circle_path, hand, turns, 0.0, 5.0, 5.0, "Free", "Free"
+        )
+        assert math.dist(curve[0], curve[-1]) < 1e-6
+
+    closed = helix.validate_parameters(
+        "path", "Right", 20.0, "Average", 5.0, 5.0, "Free", "Free", True
+    )
+    assert closed["closed"] is True
+    invalid = (
+        ("spiral", "Right", 5.0, "Average", 5.0, 25.0, "Free", "Free", True),
+        ("path", "Right", 20.0, "Average", 5.0, 6.0, "Free", "Free", True),
+        ("path", "Right", 20.0, "Average", 5.0, 5.0, "Free", "Parallel", True),
+        ("path", "Right", 20.0, "Average", 10.0, 10.0, "Continuous", "Free", True),
+    )
+    for args in invalid:
+        try:
+            helix.validate_parameters(*args)
+        except helix.HelixError:
+            pass
+        else:
+            raise AssertionError("accepted invalid closed helix values: {}".format(args))
+
+
+def test_a_circle_makes_a_closed_helix_path():
+    points = [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)]
+    circles = [(0, 1)]
+    normals = [(0.0, 0.0, 1.0)]
+    refs = helix.order_path_refs(
+        points, [], [], [], [], [0], circles, normals
+    )
+    assert refs == [["Circle", 0, False]], refs
+    try:
+        helix.order_path_refs(
+            points,
+            [(0, 1)],
+            [],
+            [0],
+            [],
+            [0],
+            [(0, 1)],
+            normals,
+        )
+    except helix.HelixError as error:
+        assert "circle alone" in str(error).lower(), error
+    else:
+        raise AssertionError("accepted a circle mixed with a segment")
+
+    path = helix.path_from_pieces(points, [], [], refs, circles, normals)
+    assert path is not None and path.closed and not path.sharp_seam
+    assert close(path.total_length, 100.0 * math.pi, 1e-6)
+    assert path.start_point == 1 and path.end_point == 1
+    assert close(path.start_tangent[1], 1.0, 1e-9), path.start_tangent
+
+    reverse_refs = [["Circle", 0, True]]
+    reverse = helix.path_from_pieces(
+        points, [], [], reverse_refs, circles, normals
+    )
+    assert reverse is not None and reverse.closed
+    assert close(reverse.start_tangent[1], -1.0, 1e-9), reverse.start_tangent
+
+    tilted_points = [(0.0, 0.0, 0.0), (40.0, 0.0, 0.0)]
+    tilted_normal = (0.0, 1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0))
+    tilted = helix.path_from_pieces(
+        tilted_points,
+        [],
+        [],
+        [["Circle", 0, False]],
+        circles,
+        [tilted_normal],
+    )
+    assert tilted is not None and tilted.closed
+    for selected_path, hand, clock, radius in (
+        (path, "Right", 0.0, 5.0),
+        (path, "Left", 45.0, 5.0),
+        (reverse, "Right", 0.0, 5.0),
+        (tilted, "Left", 30.0, 4.0),
+    ):
+        assert close(
+            helix.path_closed_turn_fraction(
+                selected_path, hand, math.radians(clock)
+            ),
+            0.0,
+            1e-9,
+        )
+        turns, _effective, warning = helix.solve_closed_turns_for_pitch(
+            selected_path,
+            20.0,
+            "Average",
+            hand,
+            math.radians(clock),
+            radius,
+            radius,
+            "Free",
+            "Free",
+        )
+        assert close(turns, round(turns), 1e-9) and "locked" in warning.lower()
+        curve = helix.path_helix_points(
+            selected_path,
+            hand,
+            turns,
+            math.radians(clock),
+            radius,
+            radius,
+            "Free",
+            "Free",
+        )
+        assert math.dist(curve[0], curve[-1]) < 1e-6, (hand, clock, turns)
+        assert all(math.isfinite(c) for point in curve for c in point)
+
+    warning = helix.path_radius_warning(path, 60.0, 60.0, "Free", "Free")
+    assert "bend radius" in warning.lower() and "60" in warning, warning
+    open_turns, open_warning = helix.solve_turns_for_pitch(
+        path, 20.0, "Average", "Right", 0.0, 5.0, 5.0, "Free", "Free"
+    )
+    assert open_turns > 2.0 and "closed path" not in open_warning.lower(), (
+        open_turns,
+        open_warning,
+    )
+    open_stats = helix.path_gap_stats(
+        path, "Right", open_turns, 0.0, 5.0, 5.0, "Free", "Free"
+    )
+    assert open_stats is not None and abs(open_stats["Average"] - 20.0) < 1e-3, open_stats
+    open_curve = helix.path_helix_points(
+        path, "Right", open_turns, 0.0, 5.0, 5.0, "Free", "Free"
+    )
+    assert math.dist(open_curve[0], open_curve[-1]) > 1e-3
+    huge_turns, huge_warning = helix.solve_turns_for_pitch(
+        path, 500.0, "Average", "Right", 0.0, 5.0, 5.0, "Free", "Free"
+    )
+    assert abs(huge_turns - 2.0) < 1e-9, huge_turns
+    assert "closed path allows" in huge_warning.lower(), huge_warning
+
+
+def test_periodic_cubic_helix_poles():
+    count = 12
+    points = [
+        (
+            50.0 * math.cos(2.0 * math.pi * i / count),
+            50.0 * math.sin(2.0 * math.pi * i / count),
+            5.0 * math.cos(4.0 * math.pi * i / count),
+        )
+        for i in range(count)
+    ]
+    samples = helix._closed_uniform_samples(points)
+    assert samples is not None and len(samples) == count, samples
+    poles = helix.periodic_cubic_poles(points)
+    assert poles is not None and len(poles) == count, poles
+    for i, point in enumerate(samples):
+        for axis in range(3):
+            expected = (
+                poles[i][axis]
+                + 4.0 * poles[(i + 1) % count][axis]
+                + poles[(i + 2) % count][axis]
+            ) / 6.0
+            assert close(expected, point[axis], 1e-9), (i, axis, expected, point[axis])
+    uneven = [points[0], points[1], points[3], points[4], points[7], points[11]]
+    uneven_poles = helix.periodic_cubic_poles(uneven)
+    assert uneven_poles is not None and len(uneven_poles) == len(uneven), uneven_poles
+    assert helix.periodic_cubic_poles(points[:3]) is None
+    assert helix.periodic_cubic_poles([(0.0, 0.0, 0.0)] * 8) is None
+
+
+def test_closed_helix_pole_cap_and_deviation_limit():
+    smooth = [
+        (
+            50.0 * math.cos(2.0 * math.pi * i / 1000),
+            50.0 * math.sin(2.0 * math.pi * i / 1000),
+            5.0 * math.sin(4.0 * math.pi * i / 1000),
+        )
+        for i in range(1000)
+    ]
+    poles = helix.closed_helix_poles(smooth)
+    assert poles is not None and len(poles) == helix.MAX_CLOSED_HELIX_POLES, poles
+    fitted = helix._periodic_cubic_value(poles, 0.0)
+    assert close(fitted[0], smooth[0][0], 1e-6), fitted
+    assert close(fitted[1], smooth[0][1], 1e-6), fitted
+    assert close(fitted[2], smooth[0][2], 1e-6), fitted
+    # Wild radial jumps cannot fit in 720 poles within 0.2 mm.
+    rough = []
+    for i in range(1000):
+        angle = 2.0 * math.pi * i / 1000
+        radius = 10.0 + (5.0 if i % 2 else -5.0)
+        rough.append((radius * math.cos(angle), radius * math.sin(angle), 0.01 * i))
+    try:
+        helix.closed_helix_poles(rough)
+    except helix.HelixError as error:
+        text = str(error).lower()
+        assert "split the path into multiple sections" in text, text
+    else:
+        raise AssertionError("accepted a closed helix over the deviation limit")
+
+
+def test_a_rope_of_tangent_arcs_bends_without_flipping():
+    """Dragging a free hint in a tangent arc chain must not turn an arc out."""
+    points = [
+        (-30.226146698, 27.542783737, 0.0),
+        (-32.76852417, -31.920492172, 0.0),
+        (-46.992650084, -1.526345496, 0.0),
+        (31.214530945, 16.949565887, 0.0),
+        (31.638259888, -18.219924927, 0.0),
+        (41.300047321, -0.516219819, 0.0),
+        (3.7802164, -29.049164042, 0.0),
+        (18.297497098, -24.924322395, 0.0),
+        (-13.926940713, -37.477386984, 0.0),
+        (6.052531194, 30.089510478, 0.0),
+        (-12.631164186, 33.403693323, 0.0),
+        (14.335009204, 26.144257639, 0.0),
+    ]
+    arcs = [(0, 2, 1), (3, 5, 4), (4, 7, 6), (6, 8, 1), (0, 10, 9), (9, 11, 3)]
+    constraints = [
+        {
+            "type": "Lock",
+            "refs": [0, 2, 1],
+            "value": [
+                points[0][0], points[0][1], 0.0,
+                points[2][0], points[2][1], 0.0,
+                points[1][0], points[1][1], 0.0,
+            ],
+        },
+        {
+            "type": "Lock",
+            "refs": [3, 5, 4],
+            "value": [
+                points[3][0], points[3][1], 0.0,
+                points[5][0], points[5][1], 0.0,
+                points[4][0], points[4][1], 0.0,
+            ],
+        },
+    ]
+    for first, second in ((5, 1), (4, 0), (4, 5), (1, 2), (0, 3)):
+        constraints.append(
+            {
+                "type": "Tangent",
+                "refs": [first, second],
+                "kinds": ["Arc", "Arc"],
+            }
+        )
+    for index, constraint in enumerate(constraints):
+        if constraint.get("type") != "Tangent":
+            continue
+        sense = solver.tangent_sense(points, [], arcs, constraints, constraint)
+        assert sense in (-1, 1), (index, sense)
+        constraints[index] = dict(constraint, sense=sense)
+
+    def normals(state):
+        result = []
+        for triple in arcs:
+            first, middle, last = (state[number] for number in triple)
+            result.append(
+                geometry.cross(
+                    geometry.sub(middle, first), geometry.sub(last, first)
+                )
+            )
+        return result
+
+    start_normals = normals(points)
+    for dragged, direction in (
+        (6, (1, 0, 0)),
+        (10, (1, 0, 0)),
+        (8, (0, -1, 0)),
+    ):
+        target = list(points[dragged])
+        target[0] += 30.0 * direction[0]
+        target[1] += 30.0 * direction[1]
+        report = solver.guide(
+            points, [], constraints, {dragged: tuple(target)}, arcs=arcs
+        )
+        assert report["ok"], report
+        moved = report["points"]
+        for index, facing in enumerate(normals(moved)):
+            assert geometry.dot(facing, start_normals[index]) > 0.0, (
+                dragged,
+                index,
+                facing,
+            )
+        for other in range(6, 12):
+            if other == dragged:
+                continue
+            shift = geometry.length(geometry.sub(moved[other], points[other]))
+            assert shift < 12.0, (dragged, other, shift)
+
+
+def test_live_drag_follows_a_translated_or_large_dimension_sketch():
+    """Live drag slack must depend on the cursor movement, not world scale."""
+    translated = [(1e6, 0.0, 0.0), (1e6 + 10.0, 0.0, 0.0)]
+    translated_constraints = [
+        {"type": "Lock", "refs": [0], "value": list(translated[0])},
+        {"type": "Distance", "refs": [0, 1], "value": 10.0},
+    ]
+    translated_target = (1e6, 10.0, 0.0)
+    report = solver.guide(
+        translated,
+        [],
+        translated_constraints,
+        {1: translated_target},
+        live=True,
+    )
+    assert report["ok"], report
+    assert report["iterations"] > 0, report["iterations"]
+    assert (
+        geometry.length(geometry.sub(report["points"][1], translated_target))
+        < 0.05
+    ), report["points"]
+
+    mixed = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (1e6, 0.0, 0.0), (1e6 + 1000.0, 0.0, 0.0)]
+    mixed_constraints = [
+        {"type": "Lock", "refs": [0], "value": list(mixed[0])},
+        {
+            "type": "Lock",
+            "refs": [2, 3],
+            "value": list(mixed[2]) + list(mixed[3]),
+        },
+        {"type": "Distance", "refs": [0, 1], "value": 10.0},
+        {"type": "Distance", "refs": [2, 3], "value": 1000.0},
+    ]
+    mixed_target = (0.0, 10.0, 0.0)
+    report = solver.guide(
+        mixed,
+        [],
+        mixed_constraints,
+        {1: mixed_target},
+        live=True,
+    )
+    assert report["ok"], report
+    assert report["iterations"] > 0, report["iterations"]
+    assert (
+        geometry.length(geometry.sub(report["points"][1], mixed_target))
+        < 0.05
+    ), report["points"]
+
+
+def test_an_unlocked_tangent_arc_follows_a_drag_without_stalling():
+    """Each live cursor step must move an unlocked arc or its control point."""
+    base = [
+        (-30.226146698, 27.542783737, 0.0),
+        (-32.76852417, -31.920492172, 0.0),
+        (-46.992650084, -1.526345496, 0.0),
+        (31.214530945, 16.949565887, 0.0),
+        (31.638259888, -18.219924927, 0.0),
+        (41.300047321, -0.516219819, 0.0),
+        (3.7802164, -29.049164042, 0.0),
+        (18.297497098, -24.924322395, 0.0),
+        (-13.926940713, -37.477386984, 0.0),
+        (6.052531194, 30.089510478, 0.0),
+        (-12.631164186, 33.403693323, 0.0),
+        (14.335009204, 26.144257639, 0.0),
+    ]
+    arcs = [(0, 2, 1), (3, 5, 4), (4, 7, 6), (6, 8, 1), (0, 10, 9), (9, 11, 3)]
+    locked = [
+        {
+            "type": "Lock",
+            "refs": list(arcs[number]),
+            "value": [c for point in arcs[number] for c in base[point]],
+        }
+        for number in (0, 1)
+    ]
+    tangents = []
+    for first, second in ((5, 1), (4, 0), (4, 5), (1, 2), (0, 3)):
+        row = {
+            "type": "Tangent",
+            "refs": [first, second],
+            "kinds": ["Arc", "Arc"],
+        }
+        sense = solver.tangent_sense(base, [], arcs, locked + tangents + [row], row)
+        assert sense in (-1, 1), (first, second, sense)
+        tangents.append(dict(row, sense=sense))
+    constraints = locked + tangents
+
+    def run(label, rules, targets, direction, steps, min_grab, max_other, max_error):
+        points = [list(point) for point in base]
+        start = [tuple(point) for point in base]
+        for step in range(1, steps + 1):
+            wanted = {
+                index: tuple(
+                    start[index][axis] + direction[axis] * step
+                    for axis in range(3)
+                )
+                for index in targets
+            }
+            previous = [tuple(point) for point in points]
+            report = solver.guide(
+                points,
+                [],
+                rules,
+                wanted,
+                arcs=arcs,
+                max_iterations=4,
+                live=True,
+                compute_dof=False,
+            )
+            assert report["ok"], (label, step, report)
+            points = [tuple(point) for point in report["points"]]
+            grabbed = max(
+                geometry.length(geometry.sub(points[index], previous[index]))
+                for index in targets
+            )
+            other = max(
+                (
+                    geometry.length(geometry.sub(points[index], previous[index]))
+                    for index in range(len(points))
+                    if index not in targets
+                ),
+                default=0.0,
+            )
+            assert grabbed > min_grab, (label, step, grabbed)
+            assert other < max_other, (label, step, other)
+        error = max(
+            geometry.length(geometry.sub(points[index], wanted[index]))
+            for index in targets
+        )
+        assert error < max_error, (label, error, points)
+
+    for number in (0, 1):
+        rules = [row for row in constraints if row is not locked[number]]
+        run(
+            "unlocked arc {}".format(number),
+            rules,
+            tuple(arcs[number]),
+            (0.0, 1.0, 0.0),
+            6,
+            0.5,
+            1.5,
+            1.0,
+        )
+    unlocked0 = [row for row in constraints if row is not locked[0]]
+    run("unlocked control point 1", unlocked0, (1,), (1.0, 0.0, 0.0), 6, 0.5, 1.5, 0.5)
+    unlocked1 = [row for row in constraints if row is not locked[1]]
+    run("unlocked control point 4", unlocked1, (4,), (1.0, 0.0, 0.0), 6, 0.5, 1.5, 0.5)
+    run("locked joint 6", constraints, (6,), (1.0, 0.0, 0.0), 6, 0.5, 1.0, 0.3)
+    run("locked arc 2", constraints, (7, 6), (1.0, 0.0, 0.0), 6, 0.5, 1.0, 4.0)
+
+    # The release path must stop early when the constraints resist the target,
+    # instead of spending every allowed pass polishing an unreachable point.
+    points = [tuple(point) for point in base]
+    wanted = {
+        index: (base[index][0] + 1.0, base[index][1], base[index][2])
+        for index in (7, 6)
+    }
+    report = solver.guide(points, [], constraints, wanted, arcs=arcs)
+    assert report["ok"], report
+    assert 0 < report["iterations"] <= 8, report["iterations"]
+
+    # A rope pulled in small live steps must keep every arc on its own side.
+    def normals(state):
+        return [
+            geometry.cross(
+                geometry.sub(state[triple[1]], state[triple[0]]),
+                geometry.sub(state[triple[2]], state[triple[0]]),
+            )
+            for triple in arcs
+        ]
+
+    start_normals = normals(base)
+    points = [tuple(point) for point in base]
+    for step in range(1, 9):
+        wanted = {8: (base[8][0], base[8][1] - float(step), 0.0)}
+        report = solver.guide(
+            points,
+            [],
+            constraints,
+            wanted,
+            arcs=arcs,
+            max_iterations=4,
+            live=True,
+            compute_dof=False,
+            reference_points=base,
+        )
+        assert report["ok"], (step, report)
+        points = [tuple(point) for point in report["points"]]
+        for number, facing in enumerate(normals(points)):
+            assert geometry.dot(facing, start_normals[number]) > 0.0, (
+                step,
+                number,
+                facing,
+            )
 
 
 def main():

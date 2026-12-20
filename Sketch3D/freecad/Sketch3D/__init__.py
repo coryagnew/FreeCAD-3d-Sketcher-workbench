@@ -15,4 +15,4 @@ The package is split so most of it can be tested without a GUI:
                 the GUI layer, imported only by FreeCAD's GUI startup
 """
 
-__version__ = "0.1.0"
+__version__ = "0.16.0"

@@ -15,6 +15,7 @@ The scene is one separator with these parts:
 * an arc with its value for each Angle,
 * a small box around each locked point,
 * a highlight layer for the current selection,
+* a selection box for the rectangle dragged over empty space,
 * the snap marker: a ring around the spot a snap will put the point.
 """
 
@@ -41,7 +42,22 @@ COLORS = {
     # Amber: readable on a white background and on the default dark one.
     "line": (0.85, 0.47, 0.10),
     "point": (1.0, 0.62, 0.15),
-    "highlight": (0.15, 0.75, 1.0),
+    # Hot pink: clearly apart from the amber, green and blue geometry, the
+    # green fixed marks and the pale plane colours, on both a white and a dark
+    # 3D background.
+    "highlight": (0.95, 0.15, 0.75),
+    # Purple: rigid-grouped geometry and its dashed boundary box, apart from
+    # the amber, green and blue of loose geometry on both backgrounds.
+    "group": (0.62, 0.22, 0.72),
+    # The rubber band of the drawing tools: its own light cyan, a temporary
+    # guide rather than a selection or construction geometry.
+    "preview": (0.15, 0.75, 1.0),
+    # The box dragged over empty space: blue solid when dragged left to right
+    # (only fully enclosed elements) and green dashed for a right-to-left drag
+    # (enclosed elements and those touching the box), as a 2D sketcher marks
+    # window and crossing selection.
+    "selection_window": (0.15, 0.55, 0.95),
+    "selection_crossing": (0.20, 0.78, 0.35),
     "axis_x": (0.90, 0.25, 0.25),
     "axis_y": (0.35, 0.80, 0.30),
     "axis_z": (0.30, 0.50, 0.95),
@@ -77,16 +93,35 @@ DIMENSION_COLOR = (0.72, 0.42, 0.95)
 #: Colour of the box drawn around a locked point.
 LOCK_COLOR = (0.10, 0.70, 0.70)
 
-#: Colour of the geometry once the sketch is fully constrained.  Green is what
-#: the 2D sketcher uses for a sketch with nothing left to constrain, and it
-#: stands out from the amber of geometry that can still move.
+#: Colour of fixed profile geometry.  Green is what the 2D sketcher uses for a
+#: sketch with nothing left to constrain, and it stands out from the amber of
+#: geometry that can still move.  Profile geometry turns green when it is fixed;
+#: construction geometry keeps its blue dashes, and only its fixed points get a
+#: green ring.
 CONSTRAINED_COLOR = (0.10, 0.70, 0.20)
 
 #: Colour of construction geometry: the blue of the 2D sketcher's construction
 #: lines, deep enough to stay readable on a white background and on a dark one.
-#: The fully constrained green deliberately does not replace it: scaffolding
-#: keeps its own colour, as it does in the sketcher.
+#: Construction geometry keeps this colour and its dashes even when it is
+#: fixed: no green line is laid along it, so it can never look selected.
 CONSTRUCTION_COLOR = (0.22, 0.30, 0.85)
+
+#: Colour of rigid-grouped geometry and the dashed box round each group.  A
+#: group keeps this colour even when it is fixed, so grouped geometry stays
+#: distinct from the amber of ungrouped geometry and from construction blue.
+GROUP_COLOR = (0.62, 0.22, 0.72)
+
+#: How many pixels larger the green mark behind a fixed construction point is
+#: than the blue point itself, which leaves a green ring around the blue dot.
+#: A selected point is larger still, so it covers the ring completely.
+FIXED_MARK_POINTS = 4.0
+
+#: How much heavier a selected line is than the line itself, and how many
+#: pixels larger a selected point is than the point itself.  The selection is
+#: drawn over the geometry without a depth test, in its own hot pink, so a
+#: selected construction line covers its blue dashes instead of blending in.
+HIGHLIGHT_WIDTH_EXTRA = 2.5
+HIGHLIGHT_POINT_EXTRA = 6.0
 
 #: The snap marker, in the two ambers of the snap button icons: a deeper ring
 #: around a light centre dot.  Deeper than the geometry on purpose, so the ring
@@ -227,6 +262,29 @@ def _flags(values, length):
     return flags + [False] * (length - len(flags))
 
 
+def _groups(values, length):
+    """*values* as a list of non-negative group ids, padded or cut to *length*."""
+    ids = []
+    for value in list(values or ())[:length]:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            number = 0
+        ids.append(number if number > 0 else 0)
+    return ids + [0] * (length - len(ids))
+
+
+def _index_set(values):
+    """Indices in *values*, skipping anything that is not a number."""
+    found = set()
+    for value in values or ():
+        try:
+            found.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return found
+
+
 def _unit(direction):
     """*direction* as a unit tuple, or ``None`` for no direction."""
     if direction is None:
@@ -240,7 +298,13 @@ def _unit(direction):
 
 def _coordinates(points):
     node = coin.SoCoordinate3()
-    node.point.setValues(0, len(points), [tuple(float(c) for c in point) for point in points])
+    # Geometry builders already produce float tuples; converting every point
+    # again for each line and point layer cost real time on a large group.
+    values = [
+        point if isinstance(point, tuple) else tuple(float(c) for c in point)
+        for point in points
+    ]
+    node.point.setValues(0, len(values), values)
     return node
 
 
@@ -251,8 +315,8 @@ def _line_set(points, index_pairs, color, width, dashed=False):
     style = coin.SoDrawStyle()
     style.lineWidth = width
     if dashed:
-        # Marks belonging to a constraint are dashed, so they read as
-        # annotations even when they run along a grid of the same colour.
+        # Constraint marks and a working plane grid that lies on a world plane
+        # are dashed, so each reads apart from a line of the same colour.
         style.linePattern = 0x3333
     separator.addChild(style)
     separator.addChild(_coordinates(points))
@@ -265,6 +329,34 @@ def _line_set(points, index_pairs, color, width, dashed=False):
         lines.coordIndex.setValues(0, len(indices), indices)
     separator.addChild(lines)
     return separator
+
+
+def _grid_set(
+    origin,
+    normal,
+    spacing,
+    size,
+    color,
+    width=1.0,
+    dashed=False,
+    skip_border=False,
+    skip_axis=False,
+):
+    """A ``SoIndexedLineSet`` for one plane grid, built as one node."""
+    grid = geometry.grid_lines(
+        origin,
+        normal,
+        spacing,
+        size,
+        skip_border=skip_border,
+        skip_axis=skip_axis,
+    )
+    coordinates = []
+    pairs = []
+    for start, end in grid:
+        pairs.append((len(coordinates), len(coordinates) + 1))
+        coordinates.extend([start, end])
+    return _line_set(coordinates, pairs, color, width, dashed)
 
 
 def _point_set(points, color, size):
@@ -294,15 +386,40 @@ class SketchNodes:
         self.geometry_root = coin.SoSeparator()
         self.constraints_root = coin.SoSeparator()
         self.highlight_root = coin.SoSeparator()
+        # A selected origin axis lives in the highlight layer too, below the
+        # geometry selection when both are drawn.
+        self.axis_highlight_root = coin.SoSeparator()
+        # The selection is the top layer: it ignores the depth buffer, so a
+        # selected line, point or axis always covers the geometry it highlights.
+        self.highlight_layer = coin.SoSeparator()
+        depth = coin.SoDepthBuffer()
+        depth.getField("test").setValue(False)
+        depth.getField("write").setValue(False)
+        self.highlight_layer.addChild(depth)
+        self.selection_box_root = coin.SoSeparator()
+        self.highlight_layer.addChild(self.axis_highlight_root)
+        self.highlight_layer.addChild(self.highlight_root)
+        self.highlight_layer.addChild(self.selection_box_root)
         # The snap marker is drawn last: it is a cursor for the next click, not
         # part of the sketch, so nothing may cover it.
         self.snap_root = coin.SoSeparator()
+        # The planes and the origin axes are see-through guides: draw them in
+        # order but do not write depth, so two overlapping grids, an axis and a
+        # grid line, or geometry on the plane cannot fight for the same pixel.
+        self.guide_depth = coin.SoDepthBuffer()
+        self.guide_depth.getField("test").setValue(True)
+        self.guide_depth.getField("write").setValue(False)
+        self.solid_depth = coin.SoDepthBuffer()
+        self.solid_depth.getField("test").setValue(True)
+        self.solid_depth.getField("write").setValue(True)
+        self.root.addChild(self.guide_depth)
         self.root.addChild(self.global_root)
         self.root.addChild(self.plane_root)
         self.root.addChild(self.axis_root)
+        self.root.addChild(self.solid_depth)
         self.root.addChild(self.geometry_root)
         self.root.addChild(self.constraints_root)
-        self.root.addChild(self.highlight_root)
+        self.root.addChild(self.highlight_layer)
         self.root.addChild(self.snap_root)
 
         #: The global planes only change with their extent and spacing.
@@ -351,8 +468,8 @@ class SketchNodes:
         locked=(),
         plane_visibility=None,
         trailing=None,
+        selection_box=None,
         editing=False,
-        fully_constrained=False,
         snap=None,
         construction_points=(),
         construction_segments=(),
@@ -360,6 +477,30 @@ class SketchNodes:
         circles=(),
         selected_circles=(),
         construction_circles=(),
+        ellipses=(),
+        selected_ellipses=(),
+        construction_ellipses=(),
+        helices=(),
+        selected_helices=(),
+        construction_helices=(),
+        bsplines=(),
+        selected_bsplines=(),
+        construction_bsplines=(),
+        group_points=(),
+        group_segments=(),
+        group_arcs=(),
+        group_circles=(),
+        group_ellipses=(),
+        group_helices=(),
+        group_bsplines=(),
+        preview_helix=None,
+        preview_silhouette=None,
+        fixed_points=(),
+        fixed_segments=(),
+        fixed_arcs=(),
+        fixed_circles=(),
+        fixed_ellipses=(),
+        fixed_bsplines=(),
         point_count=None,
         axis_reach=0.0,
         axis_view=None,
@@ -380,7 +521,11 @@ class SketchNodes:
         small cross there.
         ``trailing`` is an optional ``(start, end)`` point pair drawn as a
         rubber band while a segment is being placed, or a list of such pairs
-        when the preview is a curve, as the three-point arc tool shows it. ``snap`` is an optional
+        when the preview is a curve, as the three-point arc tool shows it.
+        ``selection_box`` is an optional ``(crossing, corners)`` pair: the four
+        world points of the rectangle dragged over empty space, and whether it
+        was dragged right to left to select touching elements too.
+        ``snap`` is an optional
         ``(position, radius, facing)``: the ring marking where the active snap
         will put the point, with the radius in model units and the ring facing
         *facing*. ``editing`` says whether
@@ -388,10 +533,17 @@ class SketchNodes:
         so without it only the geometry and the short origin triad are drawn.
         Open, the triad's axes run endless across the view, the way the 2D
         sketcher draws its axes.
-        ``fully_constrained`` draws the geometry in the constrained colour.
+        ``fixed_points``, ``fixed_segments``, ``fixed_arcs``, ``fixed_circles``,
+        ``fixed_ellipses`` and ``fixed_bsplines`` are indices of the geometry the constraints hold
+        in place: fixed profile geometry is drawn in the constrained colour, and
+        a fixed point of construction geometry gets a green ring.  Construction
+        edges stay blue and dashed whether they are fixed or not.
         ``working_plane`` is the Show plane toolbar button: False leaves the
-        sketch plane and its grid out of the scene, and the world plane that
-        stands in for it when the sketch lies on one of them.
+        sketch plane and its grid out of the scene.  The three global planes
+        keep their own switches, so hiding the working plane never hides a
+        world plane, and hiding a world plane never hides the working plane.
+        When the sketch plane lies on one of the world planes, the working plane
+        grid is drawn dashed over the coloured grid so both stay readable.
         ``point_count`` is how many entries of ``points`` are the sketch's own:
         a preview appends its samples after them, and those are curve samples
         that must not be drawn as point markers.
@@ -402,40 +554,37 @@ class SketchNodes:
         the planes, construction geometry is editing furniture: it is drawn
         only while the sketch is open in its task panel, because outside it
         the sketch is its shape, and its shape has no scaffolding.
+        ``group_points``, ``group_segments``, ``group_arcs``,
+        ``group_circles``, ``group_ellipses``, ``group_helices`` and
+        ``group_bsplines`` hold the positive rigid-group id of each element (0
+        is ungrouped).  Grouped geometry is drawn purple, grouped construction
+        geometry dashed purple, and each group gets a dashed purple bounding
+        box with a ``Group N`` label so grouped geometry reads apart from
+        ungrouped geometry.
         """
         palette = dict(COLORS)
         if colors:
             palette.update({key: value for key, value in colors.items() if value})
-
-        if fully_constrained:
-            # The colour *is* the message, so it wins over the view's own line
-            # and point colours: a sketch with nothing left to constrain is
-            # drawn green.
-            palette["line"] = CONSTRAINED_COLOR
-            palette["point"] = CONSTRAINED_COLOR
 
         visibility = {
             name: bool((plane_visibility or {}).get(name, True))
             for name in ("XY", "XZ", "YZ")
         }
 
-        # When the sketch plane lies on one of the world planes, that plane *is*
-        # the working plane: its coloured grid stands in for the sketch plane's
-        # own surface, and switching the world plane off switches the working
-        # plane off with it, instead of leaving a second grid behind.
+        # The working plane and the three world planes are separate switches.
         # Outside the task panel no plane is drawn at all: they only get in the
         # way of the geometry the other workbenches are looking at.
         sketch_plane = self._global_plane_of(plane_origin, plane_normal)
-        surface = bool(editing) and sketch_plane is None
-
-        # The Show plane button turns off exactly one plane: the sketch plane's
-        # own surface and grid, and the world plane that stands in for it when
-        # the two are the same plane.
-        if not working_plane:
+        if not working_plane or not editing:
             show_plane = False
             show_grid = False
-            if sketch_plane is not None:
-                visibility[sketch_plane] = False
+
+        # When the working plane lies on one of the world planes, both grids can
+        # land on the same lines.  Draw the working plane dashed so a coloured
+        # world grid stays visible between its dashes.  This depends only on
+        # where the sketch is, so a world-plane switch never restyles the
+        # working plane.
+        dashed = bool(show_plane and editing and sketch_plane is not None)
 
         # The origin triad: short stubs unless the sketch is open, when its axes
         # run across the view.  *axis_reach* is how far the view provider
@@ -470,7 +619,7 @@ class SketchNodes:
             float(grid_spacing),
             bool(show_plane),
             bool(show_grid),
-            bool(surface),
+            bool(dashed),
             tuple(palette["plane"]),
             tuple(palette["grid"]),
             tuple(palette["border"]),
@@ -501,7 +650,7 @@ class SketchNodes:
                 show_plane,
                 show_grid,
                 palette,
-                surface,
+                dashed,
             )
             self._plane_signature = signature
         self._build_geometry(
@@ -517,6 +666,28 @@ class SketchNodes:
             construction_arcs=construction_arcs,
             circles=circles,
             construction_circles=construction_circles,
+            ellipses=ellipses,
+            construction_ellipses=construction_ellipses,
+            helices=helices,
+            construction_helices=construction_helices,
+            bsplines=bsplines,
+            construction_bsplines=construction_bsplines,
+            group_points=group_points,
+            group_segments=group_segments,
+            group_arcs=group_arcs,
+            group_circles=group_circles,
+            group_ellipses=group_ellipses,
+            group_helices=group_helices,
+            group_bsplines=group_bsplines,
+            plane_size=plane_size,
+            preview_helix=preview_helix,
+            preview_silhouette=preview_silhouette,
+            fixed_points=fixed_points,
+            fixed_segments=fixed_segments,
+            fixed_arcs=fixed_arcs,
+            fixed_circles=fixed_circles,
+            fixed_ellipses=fixed_ellipses,
+            fixed_bsplines=fixed_bsplines,
             point_count=point_count,
             editing=bool(editing),
         )
@@ -543,7 +714,14 @@ class SketchNodes:
             selected_arcs=selected_arcs,
             circles=circles,
             selected_circles=selected_circles,
+            ellipses=ellipses,
+            selected_ellipses=selected_ellipses,
+            helices=helices,
+            selected_helices=selected_helices,
+            bsplines=bsplines,
+            selected_bsplines=selected_bsplines,
         )
+        self._build_selection_box(selection_box, line_width, palette)
         self._build_snap_marker(snap)
 
     # -- parts -----------------------------------------------------------------
@@ -588,14 +766,18 @@ class SketchNodes:
             normal = PLANE_NORMALS[name]
             corners = geometry.plane_corners(origin, normal, size)
             if grid_spacing and grid_spacing > 0:
-                grid = geometry.grid_lines(origin, normal, grid_spacing, size)
-                coordinates = []
-                pairs = []
-                for start, end in grid:
-                    pairs.append((len(coordinates), len(coordinates) + 1))
-                    coordinates.extend([start, end])
+                # Leave the outline and the world axes to their own lines, so
+                # no two lines share a place on the grid.
                 self.global_root.addChild(
-                    _line_set(coordinates, pairs, colour, 1.0)
+                    _grid_set(
+                        origin,
+                        normal,
+                        grid_spacing,
+                        size,
+                        colour,
+                        skip_border=True,
+                        skip_axis=True,
+                    )
                 )
             self.global_root.addChild(
                 _line_set(
@@ -820,7 +1002,7 @@ class SketchNodes:
         show_plane,
         show_grid,
         palette,
-        surface=True,
+        dashed=False,
     ):
         """The sketch plane's own grid and outline."""
         self.plane_rebuilds += 1
@@ -828,35 +1010,38 @@ class SketchNodes:
         if not show_plane:
             return
 
-        origin = tuple(float(c) for c in origin)
-        normal = tuple(float(c) for c in normal)
-        corners = geometry.plane_corners(origin, normal, size)
-        if surface:
-
         # No filled face: the plane is drawn as a grid plus a border, so it is
         # see-through and nothing behind it is hidden.  A translucent face was
         # tried and measured: Coin's material transparency is heavily damped in
         # FreeCAD's viewer, so even ``transparency = 1.0`` still renders at about
         # half opacity and keeps covering the geometry behind the plane.
-
-            if show_grid and grid_spacing and grid_spacing > 0:
-                grid = geometry.grid_lines(origin, normal, grid_spacing, size)
-                coordinates = []
-                pairs = []
-                for start, end in grid:
-                    pairs.append((len(coordinates), len(coordinates) + 1))
-                    coordinates.extend([start, end])
-                self.plane_root.addChild(
-                    _line_set(coordinates, pairs, palette["grid"], 1.0)
-                )
-
-            # The outline carries the plane colour, since there is no filled face
-            # left for it to tint.
+        origin = tuple(float(c) for c in origin)
+        normal = tuple(float(c) for c in normal)
+        corners = geometry.plane_corners(origin, normal, size)
+        if show_grid and grid_spacing and grid_spacing > 0:
             self.plane_root.addChild(
-                _line_set(
-                    corners, [(0, 1), (1, 2), (2, 3), (3, 0)], palette["plane"], 2.0
+                _grid_set(
+                    origin,
+                    normal,
+                    grid_spacing,
+                    size,
+                    palette["grid"],
+                    dashed=dashed,
+                    skip_border=True,
                 )
             )
+
+        # The outline carries the plane colour, since there is no filled face
+        # left for it to tint.
+        self.plane_root.addChild(
+            _line_set(
+                corners,
+                [(0, 1), (1, 2), (2, 3), (3, 0)],
+                palette["plane"],
+                2.0,
+                dashed,
+            )
+        )
 
     def _build_axes(self):
         """The origin triad: short stubs closed, endless axes while open.
@@ -871,6 +1056,7 @@ class SketchNodes:
         left in place of the sketch plane.
         """
         self.axis_root.removeAllChildren()
+        self.axis_highlight_root.removeAllChildren()
         if self._axis_state is None:
             return
         (
@@ -886,6 +1072,7 @@ class SketchNodes:
         length = axis_length(size, self.axis_reach if endless else 0.0)
         separator = coin.SoSeparator()
         axes = _skip_fit_group() if endless else separator
+        selected_line = None
         for axis, colour in enumerate(colours[:3]):
             direction = [0.0, 0.0, 0.0]
             direction[axis] = 1.0
@@ -906,16 +1093,13 @@ class SketchNodes:
                 else list(origin)
             )
             end = [origin[i] + length * direction[i] for i in range(3)]
-            # A selected axis is drawn like any other selected element: the
-            # highlight colour, and heavier, so it reads as picked.
-            selected = axis == selected_axis
+            if axis == selected_axis:
+                # A selected axis is drawn in the top selection layer, like
+                # any other selected element, so no geometry covers it.
+                selected_line = [tuple(start), tuple(end)]
+                continue
             axes.addChild(
-                _line_set(
-                    [tuple(start), tuple(end)],
-                    [(0, 1)],
-                    highlight if selected else colour,
-                    4.0 if selected else 2.0,
-                )
+                _line_set([tuple(start), tuple(end)], [(0, 1)], colour, 2.0)
             )
         if endless:
             separator.addChild(axes)
@@ -927,13 +1111,24 @@ class SketchNodes:
             _point_set([origin], colours[3], DEFAULT_POINT_PIXELS + 3.0)
         )
         self.axis_root.addChild(separator)
+        if selected_line is not None:
+            selected = _skip_fit_group() if endless else coin.SoSeparator()
+            selected.addChild(
+                _line_set(
+                    selected_line,
+                    [(0, 1)],
+                    highlight,
+                    2.0 + HIGHLIGHT_WIDTH_EXTRA,
+                )
+            )
+            self.axis_highlight_root.addChild(selected)
 
     def set_axis_reach(self, reach, view=None):
         """Redraw the origin triad for a new camera zoom or direction.
 
         The axes of the open sketch follow the view, so this runs on every
-        camera move; it touches only the three lines and the origin dot, never
-        the plane grid.
+        camera move; it touches only the axes, their selection highlight and the
+        origin dot, never the plane grid.
         """
         reach = max(0.0, float(reach))
         view = _unit(view)
@@ -968,29 +1163,105 @@ class SketchNodes:
         construction_arcs=(),
         circles=(),
         construction_circles=(),
+        ellipses=(),
+        construction_ellipses=(),
+        helices=(),
+        construction_helices=(),
+        bsplines=(),
+        construction_bsplines=(),
+        group_points=(),
+        group_segments=(),
+        group_arcs=(),
+        group_circles=(),
+        group_ellipses=(),
+        group_helices=(),
+        group_bsplines=(),
+        plane_size=100.0,
+        preview_helix=None,
+        preview_silhouette=None,
+        fixed_points=(),
+        fixed_segments=(),
+        fixed_arcs=(),
+        fixed_circles=(),
+        fixed_ellipses=(),
+        fixed_bsplines=(),
         point_count=None,
         editing=True,
     ):
         self.geometry_root.removeAllChildren()
-        vectors = [tuple(float(c) for c in point) for point in points]
+        vectors = [
+            point if isinstance(point, tuple) else tuple(float(c) for c in point)
+            for point in points
+        ]
         segment_flags = _flags(construction_segments, len(segments))
         arc_flags = _flags(construction_arcs, len(arcs or ()))
         circle_flags = _flags(construction_circles, len(circles or ()))
+        ellipse_flags = _flags(construction_ellipses, len(ellipses or ()))
+        helix_flags = _flags(construction_helices, len(helices or ()))
+        bspline_flags = _flags(construction_bsplines, len(bsplines or ()))
+        group_color = tuple(palette.get("group", GROUP_COLOR))
+        visible = len(vectors)
+        if point_count is not None:
+            visible = max(0, min(int(point_count), len(vectors)))
+        point_group_flags = _groups(group_points, visible)
+        segment_group_flags = _groups(group_segments, len(segments))
+        arc_group_flags = _groups(group_arcs, len(arcs or ()))
+        circle_group_flags = _groups(group_circles, len(circles or ()))
+        ellipse_group_flags = _groups(group_ellipses, len(ellipses or ()))
+        helix_group_flags = _groups(group_helices, len(helices or ()))
+        bspline_group_flags = _groups(group_bsplines, len(bsplines or ()))
+        arc_curves = {}
+        circle_curves = {}
+        ellipse_curves = {}
+        bspline_curves = {}
+        visible_groups = set()
+        fixed_point_set = _index_set(fixed_points)
+        fixed_segment_set = _index_set(fixed_segments)
+        fixed_arc_set = _index_set(fixed_arcs)
+        fixed_circle_set = _index_set(fixed_circles)
+        fixed_ellipse_set = _index_set(fixed_ellipses)
+        fixed_bspline_set = _index_set(fixed_bsplines)
 
         # Segments are drawn as they are; an arc is sampled along its true
         # circle, so the line set only exists in the view - the sketch's shape
-        # carries the real arc edge.  Construction geometry goes into its own
-        # line set, so it can be dashed without dashing the profile.
+        # carries the real arc edge.  The profile, the fixed profile, the
+        # construction geometry and grouped geometry each get their own line
+        # set, so the green, the blue, the purple and the dashes never spread
+        # to the rest.
         coordinates = list(vectors)
         pairs = []
+        fixed_pairs = []
         construction_pairs = []
+        group_pairs = []
+        group_construction_pairs = []
+
+        def add_links(links, construction, fixed, group_id=0):
+            """Put *links* in the layer its flags call for."""
+            if group_id:
+                if construction:
+                    group_construction_pairs.extend(links)
+                else:
+                    group_pairs.extend(links)
+            elif construction:
+                construction_pairs.extend(links)
+            elif fixed:
+                fixed_pairs.extend(links)
+            else:
+                pairs.extend(links)
+
         for index, (start, end) in enumerate(segments):
             if not (0 <= start < len(vectors) and 0 <= end < len(vectors)):
                 continue
             if segment_flags[index] and not editing:
                 continue  # scaffolding is not drawn with the panel closed
-            target = construction_pairs if segment_flags[index] else pairs
-            target.append((start, end))
+            if segment_group_flags[index]:
+                visible_groups.add(segment_group_flags[index])
+            add_links(
+                [(start, end)],
+                segment_flags[index],
+                index in fixed_segment_set,
+                segment_group_flags[index],
+            )
         for index, (start, middle, end) in enumerate(arcs or ()):
             if not all(0 <= ref < len(vectors) for ref in (start, middle, end)):
                 continue
@@ -1001,11 +1272,16 @@ class SketchNodes:
             )
             if not curve or len(curve) < 2:
                 continue
+            arc_curves[index] = curve
+            if arc_group_flags[index]:
+                visible_groups.add(arc_group_flags[index])
             base = len(coordinates)
             coordinates.extend(curve)
-            target = construction_pairs if arc_flags[index] else pairs
-            target.extend(
-                (base + step, base + step + 1) for step in range(len(curve) - 1)
+            add_links(
+                [(base + step, base + step + 1) for step in range(len(curve) - 1)],
+                arc_flags[index],
+                index in fixed_arc_set,
+                arc_group_flags[index],
             )
         for index, entry in enumerate(circles or ()):
             if circle_flags[index] and not editing:
@@ -1014,15 +1290,85 @@ class SketchNodes:
             curve = geometry.circle_polyline(centre, normal, radius)
             if not curve or len(curve) < 2:
                 continue
+            circle_curves[index] = curve
+            if circle_group_flags[index]:
+                visible_groups.add(circle_group_flags[index])
             base = len(coordinates)
             coordinates.extend(curve)
-            target = construction_pairs if circle_flags[index] else pairs
-            target.extend(
+            add_links(
+                [(base + step, base + step + 1) for step in range(len(curve) - 1)],
+                circle_flags[index],
+                index in fixed_circle_set,
+                circle_group_flags[index],
+            )
+        for index, curve in enumerate(ellipses or ()):
+            if not curve or len(curve) < 2:
+                continue
+            if ellipse_flags[index] and not editing:
+                continue  # scaffolding is not drawn with the panel closed
+            curve_points = [tuple(float(c) for c in point) for point in curve]
+            ellipse_curves[index] = curve_points
+            if ellipse_group_flags[index]:
+                visible_groups.add(ellipse_group_flags[index])
+            base = len(coordinates)
+            coordinates.extend(curve_points)
+            add_links(
+                [
+                    (base + step, base + step + 1)
+                    for step in range(len(curve_points) - 1)
+                ],
+                ellipse_flags[index],
+                index in fixed_ellipse_set,
+                ellipse_group_flags[index],
+            )
+        for index, curve in enumerate(bsplines or ()):
+            if not curve or len(curve) < 2:
+                continue
+            if bspline_flags[index] and not editing:
+                continue  # scaffolding is not drawn with the panel closed
+            curve_points = [tuple(float(c) for c in point) for point in curve]
+            bspline_curves[index] = curve_points
+            if bspline_group_flags[index]:
+                visible_groups.add(bspline_group_flags[index])
+            base = len(coordinates)
+            coordinates.extend(curve_points)
+            add_links(
+                [
+                    (base + step, base + step + 1)
+                    for step in range(len(curve_points) - 1)
+                ],
+                bspline_flags[index],
+                index in fixed_bspline_set,
+                bspline_group_flags[index],
+            )
+        for index, curve in enumerate(helices or ()):
+            if not curve or len(curve) < 2:
+                continue
+            if helix_flags[index] and not editing:
+                continue  # scaffolding is not drawn with the panel closed
+            base = len(coordinates)
+            coordinates.extend(
+                tuple(float(c) for c in point) for point in curve
+            )
+            links = [
                 (base + step, base + step + 1) for step in range(len(curve) - 1)
+            ]
+            if helix_group_flags[index]:
+                visible_groups.add(helix_group_flags[index])
+            add_links(
+                links,
+                helix_flags[index],
+                False,
+                helix_group_flags[index],
             )
         if pairs:
             self.geometry_root.addChild(
                 _line_set(coordinates, pairs, palette["line"], line_width)
+            )
+        if fixed_pairs:
+            # Fixed profile geometry turns green, as in the 2D sketcher.
+            self.geometry_root.addChild(
+                _line_set(coordinates, fixed_pairs, CONSTRAINED_COLOR, line_width)
             )
         if construction_pairs:
             # Dashed as well as blue: scaffolding has to read as scaffolding
@@ -1036,6 +1382,210 @@ class SketchNodes:
                     dashed=True,
                 )
             )
+        if group_pairs:
+            self.geometry_root.addChild(
+                _line_set(coordinates, group_pairs, group_color, line_width)
+            )
+        if group_construction_pairs:
+            self.geometry_root.addChild(
+                _line_set(
+                    coordinates,
+                    group_construction_pairs,
+                    group_color,
+                    line_width,
+                    dashed=True,
+                )
+            )
+        # A dashed box and label round each group make its boundary visible
+        # even when its members are spread apart or fixed.
+        group_extents = {}
+
+        point_visible_flags = _flags(construction_points, visible)
+        for index, group_id in enumerate(point_group_flags):
+            if not group_id or index >= visible:
+                continue
+            if not point_visible_flags[index] or editing:
+                visible_groups.add(group_id)
+
+        def include_in_group(group_id, position):
+            if not group_id or group_id not in visible_groups:
+                return
+            bounds = group_extents.get(group_id)
+            x = float(position[0])
+            y = float(position[1])
+            z = float(position[2])
+            if bounds is None:
+                group_extents[group_id] = [[x, y, z], [x, y, z]]
+                return
+            low, high = bounds
+            if x < low[0]:
+                low[0] = x
+            elif x > high[0]:
+                high[0] = x
+            if y < low[1]:
+                low[1] = y
+            elif y > high[1]:
+                high[1] = y
+            if z < low[2]:
+                low[2] = z
+            elif z > high[2]:
+                high[2] = z
+
+        for index, group_id in enumerate(point_group_flags):
+            if group_id and index < len(vectors):
+                include_in_group(group_id, vectors[index])
+        for index, group_id in enumerate(segment_group_flags):
+            if group_id and index < len(segments):
+                start, end = segments[index]
+                # A segment whose ends are already counted as group points
+                # adds nothing to the box; this is the common case for a
+                # grouped profile and skips two calls per segment.
+                if (
+                    0 <= start < len(point_group_flags)
+                    and 0 <= end < len(point_group_flags)
+                    and point_group_flags[start] == group_id
+                    and point_group_flags[end] == group_id
+                ):
+                    continue
+                for ref in (start, end):
+                    if 0 <= ref < len(vectors):
+                        include_in_group(group_id, vectors[ref])
+        for index, group_id in enumerate(arc_group_flags):
+            if group_id and index < len(arcs or ()):
+                curve = arc_curves.get(index)
+                if curve:
+                    for point in curve:
+                        include_in_group(group_id, point)
+                else:
+                    for ref in (arcs or ())[index]:
+                        if 0 <= ref < len(vectors):
+                            include_in_group(group_id, vectors[ref])
+        for index, group_id in enumerate(circle_group_flags):
+            if group_id and index < len(circles or ()):
+                curve = circle_curves.get(index)
+                if curve:
+                    for point in curve:
+                        include_in_group(group_id, point)
+                else:
+                    include_in_group(group_id, (circles or ())[index][0])
+        for index, group_id in enumerate(ellipse_group_flags):
+            if group_id and index < len(ellipses or ()):
+                curve = ellipse_curves.get(index)
+                if curve:
+                    for point in curve:
+                        include_in_group(group_id, point)
+        for index, group_id in enumerate(bspline_group_flags):
+            if group_id and index < len(bsplines or ()):
+                curve = bspline_curves.get(index)
+                if curve:
+                    for point in curve:
+                        include_in_group(group_id, point)
+        for index, group_id in enumerate(helix_group_flags):
+            if group_id and index < len(helices or ()):
+                for point in helices[index] or ():
+                    include_in_group(group_id, point)
+        for group_id in sorted(group_extents):
+            low, high = group_extents[group_id]
+            extent = max(high[axis] - low[axis] for axis in range(3))
+            pad = max(extent * 0.06, float(plane_size) * 0.01, 1e-6)
+            low = [low[axis] - pad for axis in range(3)]
+            high = [high[axis] + pad for axis in range(3)]
+            corners = [
+                (
+                    low[0] if sx == 0 else high[0],
+                    low[1] if sy == 0 else high[1],
+                    low[2] if sz == 0 else high[2],
+                )
+                for sx in (0, 1)
+                for sy in (0, 1)
+                for sz in (0, 1)
+            ]
+            edges = [
+                (first, second)
+                for first in range(8)
+                for second in range(first + 1, 8)
+                if bin(first ^ second).count("1") == 1
+            ]
+            self.geometry_root.addChild(
+                _line_set(corners, edges, group_color, line_width, dashed=True)
+            )
+            self.geometry_root.addChild(
+                _label(
+                    (high[0], high[1], high[2]),
+                    "Group {}".format(group_id),
+                    group_color,
+                    11.0,
+                )
+            )
+        if preview_helix and len(preview_helix) >= 2:
+            preview_points = [
+                tuple(float(c) for c in point) for point in preview_helix
+            ]
+            preview_pairs = [
+                (step, step + 1) for step in range(len(preview_points) - 1)
+            ]
+            self.geometry_root.addChild(
+                _line_set(
+                    preview_points,
+                    preview_pairs,
+                    palette["preview"],
+                    line_width + 1.0,
+                )
+            )
+        if preview_silhouette:
+            scale_markers = []
+            for entry in preview_silhouette:
+                try:
+                    points, accepted, kind = entry
+                except (TypeError, ValueError):
+                    continue
+                vectors = [
+                    tuple(float(c) for c in point)
+                    for point in points
+                ]
+                if kind in ("scale", "trimex"):
+                    if len(vectors) == 1:
+                        if kind == "scale":
+                            scale_markers.append(vectors[0])
+                        continue
+                    if len(vectors) < 2:
+                        continue
+                    pairs = [
+                        (step, step + 1) for step in range(len(vectors) - 1)
+                    ]
+                    self.geometry_root.addChild(
+                        _line_set(
+                            vectors,
+                            pairs,
+                            palette["preview"],
+                            line_width + 2.0,
+                        )
+                    )
+                    continue
+                if len(vectors) < 2:
+                    continue
+                pairs = [
+                    (step, step + 1) for step in range(len(vectors) - 1)
+                ]
+                if geometry.length(geometry.sub(vectors[0], vectors[-1])) > 1e-7:
+                    pairs.append((len(vectors) - 1, 0))
+                self.geometry_root.addChild(
+                    _line_set(
+                        vectors,
+                        pairs,
+                        palette["preview"] if accepted else (0.45, 0.45, 0.45),
+                        line_width + (2.0 if accepted else 0.8),
+                        dashed=not accepted,
+                    )
+                )
+            if scale_markers:
+                self.geometry_root.addChild(
+                    _point_set(
+                        scale_markers,
+                        palette["preview"],
+                        point_size + 2.0,
+                    )
+                )
         if trailing is not None:
             # One pair for the straight rubber band of the line tools, several
             # when a curve is previewed as a polyline, like the arc being drawn.
@@ -1049,26 +1599,57 @@ class SketchNodes:
             ]
             if live:
                 self.geometry_root.addChild(
-                    _line_set(vectors, live, palette["highlight"], line_width + 1.0)
+                    _line_set(vectors, live, palette["preview"], line_width + 1.0)
                 )
         # A preview's curve samples are appended after the sketch's points, so
         # only the first ``point_count`` entries are points that get a marker.
-        visible = len(vectors)
-        if point_count is not None:
-            visible = max(0, min(int(point_count), len(vectors)))
         if visible:
             point_flags = _flags(construction_points, visible)
-            ordinary = [
-                vector
-                for index, vector in enumerate(vectors[:visible])
-                if not point_flags[index]
-            ]
-            scaffolding = [
-                vector for index, vector in enumerate(vectors[:visible]) if point_flags[index]
-            ]
+            ordinary = []
+            ordinary_fixed = []
+            scaffolding = []
+            scaffolding_fixed = []
+            grouped_points = []
+            grouped_scaffolding = []
+            for index, vector in enumerate(vectors[:visible]):
+                if point_group_flags[index]:
+                    if point_flags[index]:
+                        grouped_scaffolding.append(vector)
+                    else:
+                        grouped_points.append(vector)
+                elif point_flags[index]:
+                    scaffolding.append(vector)
+                    if index in fixed_point_set:
+                        scaffolding_fixed.append(vector)
+                elif index in fixed_point_set:
+                    ordinary_fixed.append(vector)
+                else:
+                    ordinary.append(vector)
             if ordinary:
                 self.geometry_root.addChild(
                     _point_set(ordinary, palette["point"], point_size)
+                )
+            if ordinary_fixed:
+                self.geometry_root.addChild(
+                    _point_set(ordinary_fixed, CONSTRAINED_COLOR, point_size)
+                )
+            if grouped_points:
+                self.geometry_root.addChild(
+                    _point_set(grouped_points, group_color, point_size)
+                )
+            if grouped_scaffolding and editing:
+                self.geometry_root.addChild(
+                    _point_set(grouped_scaffolding, group_color, point_size)
+                )
+            if scaffolding_fixed and editing:
+                # A larger green point behind the blue dot leaves a green ring
+                # round it: fixed, and still construction.
+                self.geometry_root.addChild(
+                    _point_set(
+                        scaffolding_fixed,
+                        CONSTRAINED_COLOR,
+                        point_size + FIXED_MARK_POINTS,
+                    )
                 )
             if scaffolding and editing:
                 self.geometry_root.addChild(
@@ -1090,9 +1671,29 @@ class SketchNodes:
         selected_arcs=(),
         circles=(),
         selected_circles=(),
+        ellipses=(),
+        selected_ellipses=(),
+        helices=(),
+        selected_helices=(),
+        bsplines=(),
+        selected_bsplines=(),
     ):
         self.highlight_root.removeAllChildren()
-        vectors = [tuple(float(c) for c in point) for point in points]
+        point_count = len(points)
+        # Highlights normally touch one or two elements.  Converting the whole
+        # sketch here turned a selected segment on a large group into another
+        # full pass over every point on each mouse movement.
+        converted = {}
+
+        def vector_at(index):
+            value = converted.get(index)
+            if value is not None:
+                return value
+            value = points[index]
+            if not isinstance(value, tuple):
+                value = tuple(float(c) for c in value)
+            converted[index] = value
+            return value
 
         # The sketch origin is selectable, so it highlights like a point.
         if selected_origin and origin is not None:
@@ -1100,31 +1701,39 @@ class SketchNodes:
                 _point_set(
                     [tuple(float(c) for c in origin)],
                     palette["highlight"],
-                    point_size + 7.0,
+                    point_size + HIGHLIGHT_POINT_EXTRA + 1.0,
                 )
             )
 
         selected_points = [
-            index for index in selected_points if 0 <= index < len(vectors)
+            index for index in selected_points if 0 <= index < point_count
         ]
         if selected_points:
             self.highlight_root.addChild(
                 _point_set(
-                    [vectors[index] for index in selected_points],
+                    [vector_at(index) for index in selected_points],
                     palette["highlight"],
-                    point_size + 4.0,
+                    point_size + HIGHLIGHT_POINT_EXTRA,
                 )
             )
 
+        segment_points = []
         pairs = []
         for index in selected_segments:
             if 0 <= index < len(segments):
                 start, end = segments[index]
-                if 0 <= start < len(vectors) and 0 <= end < len(vectors):
-                    pairs.append((start, end))
+                if 0 <= start < point_count and 0 <= end < point_count:
+                    base = len(segment_points)
+                    segment_points.extend((vector_at(start), vector_at(end)))
+                    pairs.append((base, base + 1))
         if pairs:
             self.highlight_root.addChild(
-                _line_set(vectors, pairs, palette["highlight"], line_width + 2.0)
+                _line_set(
+                    segment_points,
+                    pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
+                )
             )
 
         # A selected arc is drawn along its true curve, like the geometry above.
@@ -1134,10 +1743,10 @@ class SketchNodes:
             if not 0 <= index < len(arcs):
                 continue
             start, middle, end = arcs[index]
-            if not all(0 <= ref < len(vectors) for ref in (start, middle, end)):
+            if not all(0 <= ref < point_count for ref in (start, middle, end)):
                 continue
             curve = geometry.arc_polyline(
-                vectors[start], vectors[middle], vectors[end]
+                vector_at(start), vector_at(middle), vector_at(end)
             )
             if not curve:
                 continue
@@ -1149,7 +1758,10 @@ class SketchNodes:
         if arc_pairs:
             self.highlight_root.addChild(
                 _line_set(
-                    arc_points, arc_pairs, palette["highlight"], line_width + 2.0
+                    arc_points,
+                    arc_pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
                 )
             )
 
@@ -1171,9 +1783,117 @@ class SketchNodes:
         if circle_pairs:
             self.highlight_root.addChild(
                 _line_set(
-                    circle_points, circle_pairs, palette["highlight"], line_width + 2.0
+                    circle_points,
+                    circle_pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
                 )
             )
+
+        # A selected ellipse or elliptical arc is drawn along its sampled curve.
+        ellipse_points = []
+        ellipse_pairs = []
+        for index in selected_ellipses:
+            if not 0 <= index < len(ellipses or ()):
+                continue
+            curve = ellipses[index]
+            if not curve or len(curve) < 2:
+                continue
+            base = len(ellipse_points)
+            ellipse_points.extend(
+                tuple(float(c) for c in point) for point in curve
+            )
+            ellipse_pairs.extend(
+                (base + step, base + step + 1)
+                for step in range(len(curve) - 1)
+            )
+        if ellipse_pairs:
+            self.highlight_root.addChild(
+                _line_set(
+                    ellipse_points,
+                    ellipse_pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
+                )
+            )
+
+        # A selected helix or spiral is drawn along its sampled curve.
+        helix_points = []
+        helix_pairs = []
+        for index in selected_helices:
+            if not 0 <= index < len(helices or ()):
+                continue
+            curve = helices[index]
+            if not curve or len(curve) < 2:
+                continue
+            base = len(helix_points)
+            helix_points.extend(
+                tuple(float(c) for c in point) for point in curve
+            )
+            helix_pairs.extend(
+                (base + step, base + step + 1) for step in range(len(curve) - 1)
+            )
+        if helix_pairs:
+            self.highlight_root.addChild(
+                _line_set(
+                    helix_points,
+                    helix_pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
+                )
+            )
+
+        # A selected B-spline is drawn along its true curve too.
+        bspline_points = []
+        bspline_pairs = []
+        for index in selected_bsplines:
+            if not 0 <= index < len(bsplines or ()):
+                continue
+            curve = bsplines[index]
+            if not curve or len(curve) < 2:
+                continue
+            base = len(bspline_points)
+            bspline_points.extend(
+                tuple(float(c) for c in point) for point in curve
+            )
+            bspline_pairs.extend(
+                (base + step, base + step + 1)
+                for step in range(len(curve) - 1)
+            )
+        if bspline_pairs:
+            self.highlight_root.addChild(
+                _line_set(
+                    bspline_points,
+                    bspline_pairs,
+                    palette["highlight"],
+                    line_width + HIGHLIGHT_WIDTH_EXTRA,
+                )
+            )
+
+    def _build_selection_box(self, box, line_width, palette):
+        """Draw the rectangle dragged over empty space to select elements."""
+        self.selection_box_root.removeAllChildren()
+        if not box:
+            return
+        try:
+            crossing, corners = box
+            corners = [tuple(float(c) for c in point) for point in corners]
+        except (TypeError, ValueError):
+            return
+        if len(corners) != 4:
+            return
+        colour = palette[
+            "selection_crossing" if crossing else "selection_window"
+        ]
+        self.selection_box_root.addChild(
+            _line_set(
+                corners,
+                [(0, 1), (1, 2), (2, 3), (3, 0)],
+                colour,
+                line_width + 0.5,
+                dashed=bool(crossing),
+            )
+        )
 
     def set_snap(self, snap):
         """Rebuild only the snap marker layer.

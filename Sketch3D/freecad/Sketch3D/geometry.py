@@ -183,6 +183,96 @@ def point_segment_distance_2d(point, start, end):
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
+def point_in_rect(point, rect, tolerance=1e-9):
+    """Whether the 2D *point* lies in the closed rectangle *rect*.
+
+    *rect* is ``(x_min, y_min, x_max, y_max)``.  The boundary counts as inside,
+    with a small *tolerance* for floating point rounding.
+    """
+    left, top, right, bottom = (float(value) for value in rect)
+    x, y = float(point[0]), float(point[1])
+    return (
+        left - tolerance <= x <= right + tolerance
+        and top - tolerance <= y <= bottom + tolerance
+    )
+
+
+def segment_touches_rect(start, end, rect, tolerance=1e-9):
+    """Whether the 2D segment *start*-*end* enters or touches *rect*.
+
+    The rectangle is closed and grown by *tolerance*.  A segment that crosses
+    it, ends inside it or only touches a corner or an edge counts as touching.
+    Liang-Barsky clipping gives the answer in one pass.
+    """
+    left, top, right, bottom = (float(value) for value in rect)
+    left -= tolerance
+    top -= tolerance
+    right += tolerance
+    bottom += tolerance
+    x0, y0 = float(start[0]), float(start[1])
+    x1, y1 = float(end[0]), float(end[1])
+    dx = x1 - x0
+    dy = y1 - y0
+    near, far = 0.0, 1.0
+    for step, distance in (
+        (-dx, x0 - left),
+        (dx, right - x0),
+        (-dy, y0 - top),
+        (dy, bottom - y0),
+    ):
+        if abs(step) <= 1e-15:
+            if distance < 0.0:
+                return False
+            continue
+        ratio = distance / step
+        if step < 0.0:
+            if ratio > far:
+                return False
+            if ratio > near:
+                near = ratio
+        else:
+            if ratio < near:
+                return False
+            if ratio < far:
+                far = ratio
+    return near <= far
+
+
+def polyline_contained_in_rect(points, rect, tolerance=1e-9):
+    """Whether every 2D point of *points* lies in *rect*.
+
+    An empty list, or a point that was not projected (``None``), is not
+    contained.
+    """
+    points = list(points)
+    if not points:
+        return False
+    return all(
+        point is not None and point_in_rect(point, rect, tolerance)
+        for point in points
+    )
+
+
+def polyline_touches_rect(points, rect, tolerance=1e-9):
+    """Whether a 2D polyline lies in, crosses or touches *rect*.
+
+    A point that was not projected (``None``) skips its own links, as the
+    nearest-polyline picking does.
+    """
+    points = list(points)
+    if any(
+        point is not None and point_in_rect(point, rect, tolerance)
+        for point in points
+    ):
+        return True
+    for first, second in zip(points, points[1:]):
+        if first is None or second is None:
+            continue
+        if segment_touches_rect(first, second, rect, tolerance):
+            return True
+    return False
+
+
 def nearest_polyline(position, polylines, tolerance):
     """The index of the polyline nearest a 2D *position*, or ``None``.
 
@@ -346,6 +436,83 @@ def circle_normal(centre, rim, view):
     return unit(normal)
 
 
+def ellipse_axes(u, v):
+    """Principal axes of the ellipse with conjugate radii *u* and *v*.
+
+    The ellipse is ``centre + u * cos(t) + v * sin(t)``.  Its two semi-axes
+    are orthogonal, with lengths the singular values of the matrix of *u* and
+    *v*; the major one is returned first.  ``None`` means *u* and *v* leave
+    no area, so there is no ellipse.
+    """
+    a = dot(u, u)
+    b = dot(u, v)
+    d = dot(v, v)
+    trace = a + d
+    determinant = a * d - b * b
+    if a <= 1e-18 or d <= 1e-18 or determinant <= 1e-18 * max(1.0, trace * trace):
+        return None
+    diff = a - d
+    disc = math.hypot(diff, 2.0 * b)
+    major_sq = 0.5 * (trace + disc)
+    minor_sq = max(0.0, 0.5 * (trace - disc))
+    if major_sq <= 1e-18 or minor_sq <= 1e-18:
+        return None
+    if abs(b) > 1e-12 * max(1.0, trace):
+        wx = b
+        wy = major_sq - a
+        size = math.hypot(wx, wy)
+        if size < 1e-15:
+            wx, wy = 1.0, 0.0
+        else:
+            wx, wy = wx / size, wy / size
+    elif a >= d:
+        wx, wy = 1.0, 0.0
+    else:
+        wx, wy = 0.0, 1.0
+    # The second parameter-space axis is a quarter turn the same way, so the
+    # two principal vectors keep the side of the original (u, v) plane.
+    major = add(scale(u, wx), scale(v, wy))
+    minor = add(scale(u, -wy), scale(v, wx))
+    return {
+        "major": major,
+        "minor": minor,
+        "major_radius": math.sqrt(major_sq),
+        "minor_radius": math.sqrt(minor_sq),
+        "angle": math.atan2(wy, wx),
+    }
+
+
+def ellipse_polyline(
+    centre, u, v, start=0.0, end=2.0 * math.pi, step_angle=math.pi / 90.0
+):
+    """A smooth polyline along the ellipse ``centre + u cos t + v sin t``.
+
+    The parameter runs from *start* to *end*; a full turn includes the last
+    point, which meets the first one.  ``None`` means the two radii leave no
+    ellipse.
+    """
+    if ellipse_axes(u, v) is None:
+        return None
+    span = float(end) - float(start)
+    if abs(span) <= 1e-12:
+        return None
+    steps = max(8, int(math.ceil(abs(span) / step_angle)))
+    centre = tuple(float(c) for c in centre)
+    points = []
+    for step in range(steps + 1):
+        angle = float(start) + span * step / steps
+        points.append(
+            add(
+                centre,
+                add(
+                    scale(u, math.cos(angle)),
+                    scale(v, math.sin(angle)),
+                ),
+            )
+        )
+    return points
+
+
 def circle_polyline(centre, normal, radius, step_angle=math.pi / 90.0):
     """A smooth closed polyline around the circle, or ``None`` for no radius.
 
@@ -416,8 +583,21 @@ def arc_middle(first, last, view, distance):
     return add(scale(add(first, last), 0.5), scale(across, distance))
 
 
-def grid_lines(origin, normal, spacing, size):
-    """Grid segments ``[(start, end), ...]`` lying in the sketch plane."""
+def grid_lines(
+    origin,
+    normal,
+    spacing,
+    size,
+    skip_border=False,
+    skip_axis=False,
+):
+    """Grid segments ``[(start, end), ...]`` lying in the sketch plane.
+
+    ``skip_border`` leaves out lines at the edge of the square, where the
+    plane's outline already lies: two lines at the same depth flicker.
+    ``skip_axis`` leaves out the two centre lines, so the coloured world axes
+    can draw there without a second line fighting them.
+    """
     if spacing is None or spacing <= 0:
         return []
     u, v = plane_basis(normal)
@@ -427,6 +607,10 @@ def grid_lines(origin, normal, spacing, size):
     for step in range(-steps, steps + 1):
         offset = step * spacing
         if abs(offset) > half + 1e-9:
+            continue
+        if skip_border and abs(abs(offset) - half) <= 1e-9:
+            continue
+        if skip_axis and abs(offset) <= 1e-9:
             continue
         u_start = add(origin, add(scale(u, offset), scale(v, -half)))
         u_end = add(origin, add(scale(u, offset), scale(v, half)))

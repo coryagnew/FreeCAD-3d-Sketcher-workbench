@@ -1,12 +1,25 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <title>Create 3D Sketch</title>
+  <defs>
+    <linearGradient id="plusGreen" x1="35" y1="34" x2="60" y2="61" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b4ffc1"/>
+      <stop offset="0.45" stop-color="#3bd75b"/>
+      <stop offset="1" stop-color="#0e8c29"/>
+    </linearGradient>
+  </defs>
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
     <path d="M6 40 L26 28 L50 35 L30 47 Z" stroke="#8a929b" stroke-width="2.5" fill="#c9cfd6" fill-opacity="0.35"/>
     <path d="M18 37 L30 31 L38 27" stroke="#f2f4f7" stroke-width="3"/>
     <circle cx="18" cy="37" r="3" fill="#3fb6f0" stroke="#3fb6f0"/>
     <circle cx="30" cy="31" r="3" fill="#3fb6f0" stroke="#3fb6f0"/>
     <circle cx="38" cy="27" r="3" fill="#3fb6f0" stroke="#3fb6f0"/>
-    <path d="M46 44 L46 58 M39 51 L53 51" stroke="#3fbf5c" stroke-width="4"/>
+  </g>
+  <!-- Large create badge: a crisp, beveled plus in the lower-right quarter. -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M42.5 33 H51.5 V42.5 H61 V51.5 H51.5 V61 H42.5 V51.5 H33 V42.5 H42.5 Z"
+          fill="url(#plusGreen)" stroke="#0a3d17" stroke-width="2.2"/>
+    <path d="M43.9 34.5 H50.1 M43.9 34.9 V41 M34.9 43.9 H41 M34.5 44.9 V50.1"
+          fill="none" stroke="#e2ffe7" stroke-width="1.25" opacity="0.72"/>
   </g>
 </svg>

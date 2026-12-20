@@ -42,9 +42,16 @@ _WATCHED = (
     "Points",
     "Segments",
     "Arcs",
+    "Circles",
+    "CircleNormals",
+    "Ellipses",
+    "Helices",
     "ConstructionPoints",
     "ConstructionSegments",
     "ConstructionArcs",
+    "ConstructionCircles",
+    "ConstructionEllipses",
+    "ConstructionHelices",
     "PlaneOrigin",
     "PlaneNormal",
     "PlaneSize",
@@ -81,25 +88,16 @@ def _defer(callback, milliseconds=0):
     """Run *callback* once the event being handled has been dealt with."""
     try:
         from PySide6 import QtCore
-
+    except ImportError:  # pragma: no cover - FreeCAD 1.0 and older ship Qt5
+        try:
+            from PySide2 import QtCore
+        except ImportError:
+            callback()
+            return
+    try:
         QtCore.QTimer.singleShot(int(milliseconds), callback)
     except Exception:  # pragma: no cover - no Qt timer to run it later
         callback()
-
-
-#: Where clicks are logged, so a click that misbehaves can be diagnosed.
-_LOG = os.path.join(_ADDON_ROOT, "pick.log")
-
-
-def _log(message):
-    """Append one line to the click log, kept small by rolling it over."""
-    try:
-        if os.path.exists(_LOG) and os.path.getsize(_LOG) > 64000:
-            os.remove(_LOG)
-        with open(_LOG, "a", encoding="utf-8") as log:
-            log.write("{} {}\n".format(time.strftime("%H:%M:%S"), message))
-    except Exception:  # pragma: no cover - a read-only install
-        pass
 
 
 def _control_down(event=None):
@@ -110,10 +108,16 @@ def _control_down(event=None):
     has no modifier to report.
     """
     try:
-        from PySide6 import QtCore, QtWidgets
-
+        try:
+            from PySide6 import QtCore, QtWidgets
+        except ImportError:  # pragma: no cover - FreeCAD 1.0 and older
+            from PySide2 import QtCore, QtWidgets
         modifiers = QtWidgets.QApplication.keyboardModifiers()
-        if modifiers & QtCore.Qt.KeyboardModifier.ControlModifier:
+        try:
+            control = QtCore.Qt.KeyboardModifier.ControlModifier
+        except AttributeError:  # pragma: no cover - the Qt5 spelling
+            control = QtCore.Qt.ControlModifier
+        if modifiers & control:
             return True
     except Exception:  # pragma: no cover - no Qt, or no modifiers to read
         pass
@@ -132,16 +136,6 @@ def _control_down(event=None):
     except Exception:  # pragma: no cover - not Windows, or no ctypes
         pass
     return False
-
-
-def _pairs_text(pairs):
-    """A selection written short enough for a log line."""
-    return "[{}]".format(
-        ", ".join(
-            "{}.{}".format(getattr(obj, "Name", "?"), element or "-")
-            for obj, element in pairs
-        )
-    )
 
 
 def _rgb(color, fallback):
@@ -164,6 +158,108 @@ def _number(value, fallback):
     return number if number > 0.0 else fallback
 
 
+def _merged_indices(primary, secondary):
+    """Both index lists in order, without quadratic list membership checks."""
+    merged = list(primary)
+    seen = set(merged)
+    for index in secondary:
+        if index not in seen:
+            seen.add(index)
+            merged.append(index)
+    return merged
+
+
+def _panel_for_sketch(obj):
+    """The open task panel editing *obj*, or ``None``."""
+    if obj is None:
+        return None
+    try:
+        from . import taskpanel
+
+        panel = taskpanel.current_panel()
+    except Exception:  # pragma: no cover - no panel module or no GUI
+        return None
+    if panel is not None and getattr(panel, "obj", None) is obj:
+        return panel
+    return None
+
+
+def _sketch_is_editing(obj):
+    """Whether *obj* is open in its task panel."""
+    if obj is None:
+        return False
+    try:
+        proxy = getattr(getattr(obj, "ViewObject", None), "Proxy", None)
+        if bool(getattr(proxy, "editing", False)):
+            return True
+    except Exception:  # pragma: no cover - a deleted or half-built object
+        pass
+    return _panel_for_sketch(obj) is not None
+
+
+def _say_close_sketch(obj):
+    """Tell the open panel why its sketch was not deleted."""
+    panel = _panel_for_sketch(obj)
+    if panel is None:
+        return
+    try:
+        panel._set_status("Close the sketch before you delete it.")
+    except Exception:  # pragma: no cover - no status line to write to
+        pass
+
+
+class ShapeCarrierGuard:
+    """Keeps an open sketch's hidden shape mirror from being deleted.
+
+    The carrier is a ``Part::FeaturePython`` so it can carry this small Python
+    view provider.  Every method it does not define falls through to FreeCAD's
+    normal Part view provider, which draws its hidden shape as before.
+    """
+
+    def __init__(self, vobj=None):
+        self.Object = None
+        if vobj is not None:
+            vobj.Proxy = self
+
+    def attach(self, vobj):
+        self.Object = getattr(vobj, "Object", None)
+
+    def __getstate__(self):
+        return None
+
+    def __setstate__(self, state):
+        self.Object = None
+        return None
+
+    def dumps(self):
+        return None
+
+    def loads(self, state):
+        self.Object = None
+        return None
+
+    def onDelete(self, vobj, subelements):
+        obj = (
+            self.Object
+            if self.Object is not None
+            else getattr(vobj, "Object", None)
+        )
+        sketch = core.sketch_of_carrier(obj) if obj is not None else None
+        if _sketch_is_editing(sketch):
+            _say_close_sketch(sketch)
+            return False
+        return True
+
+    def canDelete(self, obj):
+        return True
+
+
+def _carrier_is_guarded(carrier):
+    """Whether *carrier* has its own Python deletion veto."""
+    view_object = getattr(carrier, "ViewObject", None)
+    return isinstance(getattr(view_object, "Proxy", None), ShapeCarrierGuard)
+
+
 class ViewProviderSketch:
     """Draws the sketch plane, its origin triad, the segments and the points."""
 
@@ -182,6 +278,9 @@ class ViewProviderSketch:
         self.selected_segments = []
         self.selected_arcs = []
         self.selected_circles = []
+        self.selected_ellipses = []
+        self.selected_helices = []
+        self.selected_bsplines = []
         self.selected_origin = False
         #: Index of the selected origin axis (0, 1, 2), or ``None``.
         self.selected_axis = None
@@ -190,6 +289,9 @@ class ViewProviderSketch:
         self.freecad_segments = []
         #: Whether the task panel is open, which is what the planes belong to.
         self.editing = False
+        #: Whether an unguarded legacy shape mirror was hidden from the tree.
+        self._hid_carrier_tree = False
+        self._carrier_tree_was_shown = True
         #: Whether the working plane is drawn: the Show plane toolbar button.
         #: A view setting of the session, not a property of the sketch.
         self.working_plane = True
@@ -198,6 +300,16 @@ class ViewProviderSketch:
         self.freecad_arcs = []
         #: Circles FreeCAD itself has selected, kept apart from the panel's own.
         self.freecad_circles = []
+        #: Ellipses FreeCAD itself has selected, kept apart from the panel's own.
+        self.freecad_ellipses = []
+        #: Helices FreeCAD itself has selected, kept apart from the panel's own.
+        self.freecad_helices = []
+        #: B-splines FreeCAD itself has selected, kept apart from the panel's own.
+        self.freecad_bsplines = []
+        #: Curve points of the helix dialog's live preview, or ``None``.
+        self.preview_helix = None
+        #: ``(points, accepted, kind)`` preview loops of Create silhouette.
+        self.preview_silhouette = None
         self._press = None
         self._press_selection = []
         #: Ctrl state of the last click in this view, for the binder observer.
@@ -207,6 +319,9 @@ class ViewProviderSketch:
         self.preview = None
         #: ``(centre index, centre, normal, radius)`` of the circle being drawn.
         self.preview_circle = None
+        #: ``(left, top, right, bottom, crossing)`` of the box dragged over empty
+        #: space to select elements, in view pixels, or ``None``.
+        self.selection_box = None
         #: Position where the active snap will put the point, or ``None``.
         self.snap = None
         #: ``(centre, radius, facing)`` of the ring the scene was built with.
@@ -218,6 +333,13 @@ class ViewProviderSketch:
         self._watching_selection = False
         #: Sensor on the view camera, so the endless axes follow a zoom.
         self._camera_sensor = None
+        #: ``(key, fixed geometry)`` kept between refreshes until the
+        #: constraints or the shape change.
+        self._fixed_cache = None
+        #: Whether a drag is moving points, so fixed marks wait for its end.
+        self._moving = False
+        #: Structure reused by every repaint of one moving drag.
+        self._moving_cache = None
 
     @staticmethod
     def _add_properties(vobj):
@@ -287,6 +409,8 @@ class ViewProviderSketch:
 
     def attach(self, vobj):
         self.Object = getattr(vobj, "Object", None)
+        self._fixed_cache = None
+        self._moving = False
         self._lift_point_size(vobj)
         # Documents saved before the mirror existed get one here, and the Part
         # feature it creates keeps its own display switched off.
@@ -349,6 +473,12 @@ class ViewProviderSketch:
             pass
 
     def updateData(self, obj, prop):
+        # During a drag the panel repaints once after each solve, through
+        # refresh_moving.  A refresh from a property change would rebuild the
+        # scene again, or repaint with the moving cache before the drag ends.
+        # set_moving(False) does the full final refresh after the release.
+        if self._moving and prop in _WATCHED:
+            return
         if prop in _WATCHED:
             self.refresh()
 
@@ -356,7 +486,12 @@ class ViewProviderSketch:
         return _ICON
 
     def claimChildren(self):
-        return []
+        if self.Object is None:
+            return []
+        try:
+            return list(core.downgrade_objects(self.Object))
+        except Exception:  # pragma: no cover - a deleted or half-built sketch
+            return []
 
     def doubleClicked(self, vobj):
         from . import commands
@@ -375,14 +510,62 @@ class ViewProviderSketch:
         if prop in _COLOURS or prop in _SIZES:
             self.refresh()
 
+    def _is_open(self):
+        """Whether this sketch is open in its task panel."""
+        obj = self.Object
+        if obj is None:
+            return False
+        return bool(self.editing) or _panel_for_sketch(obj) is not None
+
     def onDelete(self, vobj, subelements):
+        """Refuse deletion of the open sketch and its tree sub-elements."""
+        if self._is_open():
+            _say_close_sketch(self.Object)
+            return False
         self._unwatch()
         self._unhook_camera()
         if self.Object is not None:
             try:
+                core.remove_downgrade_objects(self.Object)
+            except Exception:  # pragma: no cover - the document is closing
+                pass
+            try:
                 core.remove_shape_carrier(self.Object)
             except Exception:  # pragma: no cover - the document is closing
                 pass
+        return True
+
+    def canDelete(self, obj):
+        """Check deletion of objects the open sketch owns or references.
+
+        A guarded carrier vetoes its own deletion in ``onDelete``.  Returning
+        ``True`` here keeps FreeCAD from showing its dependency warning, whose
+        ``Continue`` would force-delete the carrier and skip that veto.  A
+        legacy plain carrier has no veto, so warn instead; it is also kept out
+        of the tree while the sketch is open.
+        """
+        if obj is None or not self._is_open():
+            return True
+        if obj is self.Object:
+            return False
+        try:
+            carrier = core.shape_carrier(self.Object)
+        except Exception:  # pragma: no cover - a deleted or half-built object
+            carrier = None
+        if carrier is not None and obj is carrier:
+            return _carrier_is_guarded(carrier)
+        try:
+            if core.is_downgrade_child(self.Object, obj):
+                # These children are rebuilt from the Data tab options, so
+                # unchecking an option must be able to remove them at once.
+                return True
+        except Exception:  # pragma: no cover - a deleted or half-built sketch
+            pass
+        try:
+            if obj in (getattr(self.Object, "OutList", None) or ()):
+                return False
+        except Exception:  # pragma: no cover - a broken link list
+            pass
         return True
 
     def detach(self):
@@ -426,14 +609,49 @@ class ViewProviderSketch:
         if editing == self.editing:
             return
         self.editing = editing
+        self._sync_carrier_tree(editing)
         self.refresh()
+
+    def _sync_carrier_tree(self, editing):
+        """Hide an unguarded legacy shape mirror from the tree while open.
+
+        New carriers carry a :class:`ShapeCarrierGuard` that vetoes deletion.
+        An old plain ``Part::Feature`` carrier has no Python view provider, so
+        while the sketch is open the safe place for it is outside the tree.
+        """
+        obj = self.Object
+        if obj is None:
+            return
+        try:
+            carrier = core.shape_carrier(obj)
+        except Exception:  # pragma: no cover - a deleted or half-built object
+            carrier = None
+        if carrier is None or _carrier_is_guarded(carrier):
+            return
+        view_object = getattr(carrier, "ViewObject", None)
+        if view_object is None:
+            return
+        try:
+            if editing:
+                if not self._hid_carrier_tree:
+                    self._carrier_tree_was_shown = bool(
+                        getattr(view_object, "ShowInTree", True)
+                    )
+                    if self._carrier_tree_was_shown:
+                        view_object.ShowInTree = False
+                        self._hid_carrier_tree = True
+            elif self._hid_carrier_tree:
+                if self._carrier_tree_was_shown:
+                    view_object.ShowInTree = True
+                self._hid_carrier_tree = False
+        except Exception:  # pragma: no cover - an old or closed view object
+            pass
 
     def set_working_plane(self, shown):
         """Draw the working plane, or leave it out of the scene.
 
-        The sketch plane, its grid, and the world plane that stands in for it
-        when the two are the same plane all follow this one switch, so the
-        Show plane button turns off exactly one plane.
+        Only the sketch plane, its grid and its outline follow this switch.
+        The three coloured world planes keep their own toolbar switches.
         """
         shown = bool(shown)
         if shown == self.working_plane:
@@ -661,8 +879,53 @@ class ViewProviderSketch:
                 curves.append((index, [self._to_screen(point) for point in curve]))
         return geometry.nearest_polyline(position, curves, tolerance)
 
+    def ellipse_at(self, position, tolerance=PICK_TOLERANCE):
+        """Index of the ellipse or elliptical arc under a screen position, or ``None``."""
+        obj = self.Object
+        if obj is None:
+            return None
+        if not bool(getattr(getattr(obj, "ViewObject", None), "Visibility", True)):
+            return None
+        curves = []
+        for index in range(len(core.ellipses(obj))):
+            curve = core.ellipse_curve_points(obj, index)
+            if not curve or len(curve) < 2:
+                continue
+            curves.append((index, [self._to_screen(point) for point in curve]))
+        return geometry.nearest_polyline(position, curves, tolerance)
+
+    def helix_at(self, position, tolerance=PICK_TOLERANCE):
+        """Index of the helix or spiral curve under a screen position."""
+        obj = self.Object
+        if obj is None:
+            return None
+        if not bool(getattr(getattr(obj, "ViewObject", None), "Visibility", True)):
+            return None
+        curves = []
+        for index in range(len(core.helices(obj))):
+            curve = core.helix_curve_points(obj, index)
+            if not curve or len(curve) < 2:
+                continue
+            curves.append((index, [self._to_screen(point) for point in curve]))
+        return geometry.nearest_polyline(position, curves, tolerance)
+
+    def bspline_at(self, position, tolerance=PICK_TOLERANCE):
+        """Index of the B-spline curve under a screen position, or ``None``."""
+        obj = self.Object
+        if obj is None:
+            return None
+        if not bool(getattr(getattr(obj, "ViewObject", None), "Visibility", True)):
+            return None
+        curves = []
+        for index in range(len(core.bsplines(obj))):
+            curve = core.bspline_curve_points(obj, index)
+            if not curve or len(curve) < 2:
+                continue
+            curves.append((index, [self._to_screen(point) for point in curve]))
+        return geometry.nearest_polyline(position, curves, tolerance)
+
     def sub_element_at(self, position, tolerance=PICK_TOLERANCE):
-        """The name of the point, segment, arc or circle under a screen position."""
+        """The name of the point, segment, arc, circle or ellipse under a screen position."""
         # Points win over the segments that end in them: they are the smaller
         # target, and a click right on one means the point.  Construction
         # geometry has no name - it is not part of the shape - so a click that
@@ -674,16 +937,39 @@ class ViewProviderSketch:
                 return name
         index = self.segment_at(position, tolerance)
         if index is not None:
-            # A collapsed segment has no edge, so it has no name either.
-            return core.segment_edge_name(self.Object, index)
+            # A collapsed or construction segment has no edge, so it has no
+            # name; keep looking for a curve that does.
+            name = core.segment_edge_name(self.Object, index)
+            if name is not None:
+                return name
         index = self.arc_at(position, tolerance)
         if index is not None:
             # The arcs follow the segments, but only the ones with an edge.
-            return core.arc_edge_name(self.Object, index)
+            name = core.arc_edge_name(self.Object, index)
+            if name is not None:
+                return name
         index = self.circle_at(position, tolerance)
         if index is not None:
             # Circles follow the arcs, but only the ones with an edge.
-            return core.circle_edge_name(self.Object, index)
+            name = core.circle_edge_name(self.Object, index)
+            if name is not None:
+                return name
+        index = self.ellipse_at(position, tolerance)
+        if index is not None:
+            # Ellipses follow the circles, before the B-splines.
+            name = core.ellipse_edge_name(self.Object, index)
+            if name is not None:
+                return name
+        index = self.bspline_at(position, tolerance)
+        if index is not None:
+            # B-splines follow the ellipses, before the helices.
+            name = core.bspline_edge_name(self.Object, index)
+            if name is not None:
+                return name
+        index = self.helix_at(position, tolerance)
+        if index is not None:
+            # Helices follow the B-splines, but only the ones with an edge.
+            return core.helix_edge_name(self.Object, index)
         return None
 
     def _whole_wire(self):
@@ -767,11 +1053,6 @@ class ViewProviderSketch:
         # building a selection element by element, so keep the element name.
         if self._whole_wire() and not additive:
             name = ""
-        _log(
-            "click {} {} additive={}".format(
-                (round(point[0]), round(point[1])), name or "whole", additive
-            )
-        )
         _defer(lambda: self._select(name, previous, additive))
 
     def _selection_snapshot(self):
@@ -901,9 +1182,7 @@ class ViewProviderSketch:
                 selection.addSelection(target, name)
         except Exception:  # pragma: no cover - a document that is closing
             return []
-        wanted = self._selection_snapshot()
-        _log("  selection={}".format(_pairs_text(wanted)))
-        return wanted
+        return self._selection_snapshot()
 
     def _verify_selection(self, wanted):
         """Put a selection back if FreeCAD dropped it while finishing the click."""
@@ -913,7 +1192,6 @@ class ViewProviderSketch:
             current = set(self._selection_snapshot())
             if set(wanted) <= current:
                 return
-            _log("  restoring {}".format(_pairs_text(wanted)))
             for obj, element in wanted:
                 if (obj, element) in current:
                     continue
@@ -952,7 +1230,7 @@ class ViewProviderSketch:
 
     def _read_selection(self):
         """Follow what FreeCAD has selected, so it is highlighted."""
-        edges, points, arcs, circles = [], [], [], []
+        edges, points, arcs, circles, ellipses, helices, bsplines = [], [], [], [], [], [], []
         try:
             carrier = core.shape_carrier(self.Object) if self.Object is not None else None
             for item in FreeCADGui.Selection.getSelectionEx():
@@ -964,24 +1242,29 @@ class ViewProviderSketch:
                     points = list(range(len(core.usable_points(self.Object))))
                     arcs = list(range(len(core.usable_arcs(self.Object))))
                     circles = list(range(len(core.usable_circles(self.Object))))
+                    ellipses = list(range(len(core.usable_ellipses(self.Object))))
+                    helices = list(range(len(core.usable_helices(self.Object))))
+                    bsplines = list(range(len(core.usable_bsplines(self.Object))))
                     continue
                 for name in item.SubElementNames:
                     try:
                         if name.startswith("Edge"):
-                            # The arcs are the edges after the segments.
                             number = int(name[4:]) - 1
-                            raw = core.segment_of_edge(self.Object, number)
-                            if raw is not None:
-                                target, index = edges, raw
-                            else:
-                                raw = core.arc_of_edge(self.Object, number)
-                                if raw is None:
-                                    raw = core.circle_of_edge(self.Object, number)
-                                    if raw is None:
-                                        continue
-                                    target, index = circles, raw
-                                else:
-                                    target, index = arcs, raw
+                            target = None
+                            for finder, bucket in (
+                                (core.segment_of_edge, edges),
+                                (core.arc_of_edge, arcs),
+                                (core.circle_of_edge, circles),
+                                (core.ellipse_of_edge, ellipses),
+                                (core.bspline_of_edge, bsplines),
+                                (core.helix_of_edge, helices),
+                            ):
+                                raw = finder(self.Object, number)
+                                if raw is not None:
+                                    target, index = bucket, raw
+                                    break
+                            if target is None:
+                                continue
                         elif name.startswith("Vertex"):
                             raw = core.point_of_vertex(
                                 self.Object, int(name[6:]) - 1
@@ -996,17 +1279,23 @@ class ViewProviderSketch:
                     if index not in target:
                         target.append(index)
         except Exception:  # pragma: no cover - no selection, or no GUI
-            edges, points, arcs, circles = [], [], [], []
+            edges, points, arcs, circles, ellipses, helices, bsplines = [], [], [], [], [], [], []
         if (
             sorted(edges) != sorted(self.freecad_segments)
             or sorted(points) != sorted(self.freecad_points)
             or sorted(arcs) != sorted(self.freecad_arcs)
             or sorted(circles) != sorted(self.freecad_circles)
+            or sorted(ellipses) != sorted(self.freecad_ellipses)
+            or sorted(helices) != sorted(self.freecad_helices)
+            or sorted(bsplines) != sorted(self.freecad_bsplines)
         ):
             self.freecad_segments = edges
             self.freecad_points = points
             self.freecad_arcs = arcs
             self.freecad_circles = circles
+            self.freecad_ellipses = ellipses
+            self.freecad_helices = helices
+            self.freecad_bsplines = bsplines
             self.refresh()
 
     # -- drawing ---------------------------------------------------------------
@@ -1022,6 +1311,9 @@ class ViewProviderSketch:
         three-point circle has no point of the sketch at its centre yet, so it
         passes ``None`` and the curve is drawn on its own.
         """
+        cleared_helix = self.preview_helix is not None
+        if cleared_helix:
+            self.preview_helix = None
         if circle is not None:
             try:
                 centre, normal, radius = circle
@@ -1034,6 +1326,8 @@ class ViewProviderSketch:
             except (TypeError, ValueError):
                 wanted = None
             if wanted == self.preview_circle and self.preview is None:
+                if cleared_helix:
+                    self.refresh()
                 return
             self.preview_circle = wanted
             self.preview = None
@@ -1048,9 +1342,33 @@ class ViewProviderSketch:
             except (TypeError, ValueError):
                 preview = None
         if preview == self.preview and self.preview_circle is None:
+            if cleared_helix:
+                self.refresh()
             return
         self.preview = preview
         self.preview_circle = None
+        self.refresh()
+
+    def set_selection_box(self, box=None):
+        """Show or hide the box dragged across empty space to select elements.
+
+        *box* is ``None`` or ``(left, top, right, bottom, crossing)`` in view
+        pixels; *crossing* is true for a right-to-left drag that also selects
+        touching elements.  The box is drawn on the camera-facing plane through
+        the sketch, so it covers the dragged screen rectangle in any view.
+        """
+        wanted = None
+        if box is not None:
+            try:
+                left, top, right, bottom, crossing = box
+                x1, x2 = sorted((float(left), float(right)))
+                y1, y2 = sorted((float(top), float(bottom)))
+                wanted = (x1, y1, x2, y2, bool(crossing))
+            except (TypeError, ValueError):
+                wanted = None
+        if wanted == self.selection_box:
+            return
+        self.selection_box = wanted
         self.refresh()
 
     def set_snap(self, position=None):
@@ -1129,16 +1447,161 @@ class ViewProviderSketch:
         return centre, radius, facing
 
     def set_selection(
-        self, points=(), segments=(), arcs=(), origin=False, circles=(), axis=None
+        self,
+        points=(),
+        segments=(),
+        arcs=(),
+        origin=False,
+        circles=(),
+        axis=None,
+        helices=(),
+        bsplines=(),
+        ellipses=(),
+        refresh=True,
     ):
-        """Highlight the given point, segment, arc and circle indices, the origin, and the axis."""
+        """Highlight the given point, segment, arc, circle, ellipse, helix and B-spline indices, the origin, and the axis."""
         self.selected_points = list(points)
         self.selected_segments = list(segments)
         self.selected_arcs = list(arcs)
         self.selected_circles = list(circles)
+        self.selected_ellipses = list(ellipses)
+        self.selected_helices = list(helices)
+        self.selected_bsplines = list(bsplines)
         self.selected_origin = bool(origin)
         self.selected_axis = axis if axis in (0, 1, 2) else None
+        if refresh:
+            self.refresh()
+
+    def refresh_moving(self):
+        """Refresh the scene after a drag moves points, reusing its structure.
+
+        The drag changes only point positions.  The segment and curve indices,
+        construction flags, group membership and fixed marks are the same for
+        every mouse movement, so the repaint keeps them cached instead of
+        reading and padding them again on each move.
+        """
         self.refresh()
+
+    def set_selection_moving(
+        self,
+        points=(),
+        segments=(),
+        arcs=(),
+        origin=False,
+        circles=(),
+        axis=None,
+        helices=(),
+        bsplines=(),
+        ellipses=(),
+    ):
+        """Store the selection and repaint once for the current drag move."""
+        self.set_selection(
+            points,
+            segments,
+            arcs,
+            origin,
+            circles=circles,
+            axis=axis,
+            helices=helices,
+            bsplines=bsplines,
+            ellipses=ellipses,
+            refresh=False,
+        )
+        self.refresh_moving()
+
+    def set_preview_helix(self, points=None):
+        """Show or clear the helix dialog's live preview curve."""
+        wanted = None
+        if points:
+            try:
+                wanted = [tuple(float(c) for c in point) for point in points]
+            except (TypeError, ValueError):
+                wanted = None
+        if wanted == self.preview_helix:
+            return
+        self.preview_helix = wanted
+        self.refresh()
+
+    def set_preview_silhouette(self, loops=None):
+        """Show or clear the silhouette review preview loops."""
+        wanted = None
+        if loops:
+            entries = []
+            for entry in loops:
+                try:
+                    if isinstance(entry, dict):
+                        points = entry.get("polyline") or entry.get("points") or ()
+                        accepted = bool(entry.get("accepted", True))
+                        kind = str(entry.get("kind") or "outer")
+                    else:
+                        points, accepted, kind = entry
+                        accepted = bool(accepted)
+                        kind = str(kind)
+                    clean = tuple(tuple(float(c) for c in point) for point in points)
+                except (TypeError, ValueError):
+                    continue
+                if len(clean) >= 2 or (kind == "scale" and len(clean) == 1):
+                    entries.append((clean, accepted, kind))
+            if entries:
+                wanted = tuple(entries)
+        if wanted == self.preview_silhouette:
+            return
+        self.preview_silhouette = wanted
+        self.refresh()
+
+    def set_moving(self, moving):
+        """Mark the start or end of a drag that moves sketch points.
+
+        A drag repaints the scene on every mouse event.  The constraints do not
+        change during a drag, so the fixed geometry measured at the press is
+        kept while the points move.  At the end the marks are measured again at
+        the final positions, so a move into a pose where a constraint loses its
+        hold updates the colours at once.
+        """
+        moving = bool(moving)
+        if moving == self._moving:
+            return
+        self._moving = moving
+        self._moving_cache = None
+        if not moving:
+            self.refresh()
+
+    def _fixed_geometry(self):
+        """Points and elements the constraints hold in place, cached.
+
+        The key holds the point coordinates too, so a move outside a drag takes
+        a stale green mark back at once.  Inside a drag the constraints do not
+        change, so the answer measured at the press is reused and repainting
+        does not run a new constraint Jacobian on every mouse move.
+        """
+        if self._moving and self._fixed_cache is not None:
+            # The fixed answer measured at the press stays valid while the
+            # drag moves points.  Do not pay for a full mobility key on every
+            # mouse movement just to throw its change away.
+            return self._fixed_cache[1]
+        try:
+            key = core.mobility_key(self.Object)
+        except Exception as error:  # pragma: no cover - never break drawing
+            App.Console.PrintWarning(
+                "Sketch3D: could not read the sketch for fixed marks: {}\n".format(
+                    error
+                )
+            )
+            return (), (), (), (), (), ()
+        if self._fixed_cache is None or self._fixed_cache[0] != key:
+            try:
+                fixed = tuple(core.fixed_elements(self.Object))
+                if len(fixed) < 6:
+                    fixed = fixed + ((),) * (6 - len(fixed))
+                self._fixed_cache = (key, fixed[:6])
+            except Exception as error:  # pragma: no cover - never break drawing
+                App.Console.PrintWarning(
+                    "Sketch3D: could not measure the fixed geometry: {}\n".format(
+                        error
+                    )
+                )
+                return (), (), (), (), (), ()
+        return self._fixed_cache[1]
 
     def refresh(self):
         obj = self.Object
@@ -1149,6 +1612,45 @@ class ViewProviderSketch:
         # Visibility itself, so there is nothing to hide here.
         self._ensure_nodes()
         self._watch_clicks()
+
+        # Topology and per-element flags do not change while a drag moves
+        # points, but reading and padding them for every layer was a large
+        # part of each repaint.  Cache them for the whole drag.
+        cache = self._moving_cache if self._moving else None
+        if self._moving and cache is None:
+            cache = {
+                "segments": solver.segments_of(obj.Segments),
+                "arcs": core.arcs(obj),
+                "construction": {
+                    kind: core.construction(obj, kind)
+                    for kind in (
+                        "Point",
+                        "Segment",
+                        "Arc",
+                        "Circle",
+                        "Ellipse",
+                        "Helix",
+                        "BSpline",
+                    )
+                },
+                "groups": {
+                    kind: core.group_membership(obj, kind)
+                    for kind in (
+                        "Point",
+                        "Segment",
+                        "Arc",
+                        "Circle",
+                        "Ellipse",
+                        "Helix",
+                        "BSpline",
+                    )
+                },
+                "circles": core.circles(obj),
+                "helix_count": len(core.helices(obj)),
+                "bspline_count": len(core.bsplines(obj)),
+                "ellipse_count": len(core.ellipses(obj)),
+            }
+            self._moving_cache = cache
 
         vobj = getattr(obj, "ViewObject", None)
         colors = {
@@ -1162,22 +1664,25 @@ class ViewProviderSketch:
         )
 
         # The panel's selection and FreeCAD's own are drawn the same way.
-        selected_segments = list(self.selected_segments)
-        for index in self.freecad_segments:
-            if index not in selected_segments:
-                selected_segments.append(index)
-        selected_arcs = list(self.selected_arcs)
-        for index in self.freecad_arcs:
-            if index not in selected_arcs:
-                selected_arcs.append(index)
-        selected_circles = list(self.selected_circles)
-        for index in self.freecad_circles:
-            if index not in selected_circles:
-                selected_circles.append(index)
-        selected_points = list(self.selected_points)
-        for index in self.freecad_points:
-            if index not in selected_points:
-                selected_points.append(index)
+        selected_segments = _merged_indices(
+            self.selected_segments, self.freecad_segments
+        )
+        selected_arcs = _merged_indices(self.selected_arcs, self.freecad_arcs)
+        selected_circles = _merged_indices(
+            self.selected_circles, self.freecad_circles
+        )
+        selected_ellipses = _merged_indices(
+            self.selected_ellipses, self.freecad_ellipses
+        )
+        selected_helices = _merged_indices(
+            self.selected_helices, self.freecad_helices
+        )
+        selected_bsplines = _merged_indices(
+            self.selected_bsplines, self.freecad_bsplines
+        )
+        selected_points = _merged_indices(
+            self.selected_points, self.freecad_points
+        )
 
         # What the constraint layer draws: a drop line per point-to-plane
         # distance, a dimension line per point-to-point distance, an arc per
@@ -1187,12 +1692,12 @@ class ViewProviderSketch:
         distances = []
         angles = []
         locked = []
-        points = list(obj.Points)
+        points = [tuple(float(c) for c in point) for point in obj.Points]
         origin = tuple(obj.PlaneOrigin)
 
         # The rubber band of the drawing tools: the segment being placed is a
         # temporary point at the cursor, chained to the last placed point.
-        scene_points = [tuple(point) for point in points]
+        scene_points = list(points)
         trailing = None
         if self.preview is not None:
             start, position = self.preview[:2]
@@ -1232,24 +1737,87 @@ class ViewProviderSketch:
                     for step in range(len(curve) - 1)
                 )
 
+        # The box dragged over empty space: its screen corners are turned into
+        # world points under the same camera, so the drawn quad covers exactly
+        # the dragged screen rectangle from any view.
+        selection_box = None
+        if self.selection_box is not None:
+            left, top, right, bottom, crossing = self.selection_box
+            view = self.active_view()
+            if view is not None:
+                corners = []
+                for x, y in (
+                    (left, top),
+                    (right, top),
+                    (right, bottom),
+                    (left, bottom),
+                ):
+                    try:
+                        point = view.getPoint(int(round(x)), int(round(y)))
+                        corners.append(tuple(float(c) for c in point))
+                    except Exception:
+                        corners = []
+                        break
+                if len(corners) == 4:
+                    selection_box = (crossing, corners)
+
         # Circles are resolved once here: the scene only draws them, and one
         # with no radius draws nothing at all.
-        circle_flags = core.construction(obj, "Circle")
+        if cache is not None:
+            construction_flags = cache["construction"]
+            circle_flags = construction_flags["Circle"]
+            circle_entries = cache["circles"]
+            helix_flags = construction_flags["Helix"]
+            helix_count = cache["helix_count"]
+            bspline_flags = construction_flags["BSpline"]
+            bspline_count = cache["bspline_count"]
+            ellipse_flags = construction_flags["Ellipse"]
+            ellipse_count = cache["ellipse_count"]
+        else:
+            construction_flags = None
+            circle_flags = core.construction(obj, "Circle")
+            circle_entries = core.circles(obj)
+            helix_flags = core.construction(obj, "Helix")
+            helix_count = len(core.helices(obj))
+            bspline_flags = core.construction(obj, "BSpline")
+            bspline_count = len(core.bsplines(obj))
+            ellipse_flags = core.construction(obj, "Ellipse")
+            ellipse_count = len(core.ellipses(obj))
         circle_normals = core.circle_normals(obj)
-        circle_entries = core.circles(obj)
         circles = []
         for index in range(len(circle_flags)):
             centre, rim = circle_entries[index]
             normal = circle_normals[index]
             if 0 <= centre < len(points) and 0 <= rim < len(points):
                 radius = geometry.circle_radius(points[centre], points[rim], normal)
-                position = tuple(points[centre])
+                position = points[centre]
             else:
                 radius = 0.0
                 position = (0.0, 0.0, 0.0)
             circles.append((position, normal, radius))
         # The points above are read once for the whole list: reading them again
         # for every circle made a redraw cost grow with the sketch's size.
+
+        # Helices and spirals are sampled curves; the scene draws each as a
+        # polyline, and a construction helix only while the panel is open.
+        helices = []
+        for index in range(helix_count):
+            curve = core.helix_curve_points(obj, index)
+            helices.append(curve if curve and len(curve) >= 2 else [])
+
+        # B-splines are real curves in the shape; the scene draws a fine
+        # polyline along each one, at the current pole positions.
+        bspline_curves = []
+        for index in range(bspline_count):
+            curve = core.bspline_curve_points(obj, index)
+            bspline_curves.append(curve if curve and len(curve) >= 2 else [])
+
+        # Ellipses and elliptical arcs are real curves too; the scene draws
+        # sampled points along each one.
+        ellipse_curves = []
+        for index in range(ellipse_count):
+            curve = core.ellipse_curve_points(obj, index)
+            ellipse_curves.append(curve if curve and len(curve) >= 2 else [])
 
         # The ring that says where the active snap will put the point.
         snap = None
@@ -1262,7 +1830,7 @@ class ViewProviderSketch:
             if ref == solver.ORIGIN:
                 return origin
             if 0 <= ref < len(points):
-                return tuple(points[ref])
+                return points[ref]
             return None
 
         for constraint in getattr(obj, "Constraints", None) or []:
@@ -1314,9 +1882,9 @@ class ViewProviderSketch:
                 if index < len(points) and other_a < len(points) and other_b < len(points):
                     angles.append(
                         (
-                            tuple(points[index]),
-                            tuple(points[other_a]),
-                            tuple(points[other_b]),
+                            points[index],
+                            points[other_a],
+                            points[other_b],
                             constraint.get("value"),
                         )
                     )
@@ -1333,18 +1901,75 @@ class ViewProviderSketch:
         axis_reach, axis_view = (
             self._camera_axes() if self.editing else (0.0, None)
         )
+        (
+            fixed_points,
+            fixed_segments,
+            fixed_arcs,
+            fixed_circles,
+            fixed_bsplines,
+            fixed_ellipses,
+        ) = self._fixed_geometry()
+        if cache is not None:
+            segments = cache["segments"]
+            arcs = cache["arcs"]
+            construction_points = construction_flags["Point"]
+            construction_segments = construction_flags["Segment"]
+            construction_arcs = construction_flags["Arc"]
+            groups = cache["groups"]
+        else:
+            segments = solver.segments_of(obj.Segments)
+            arcs = core.arcs(obj)
+            construction_points = core.construction(obj, "Point")
+            construction_segments = core.construction(obj, "Segment")
+            construction_arcs = core.construction(obj, "Arc")
+            groups = None
+        if groups is None:
+            group_points = core.group_membership(obj, "Point")
+            group_segments = core.group_membership(obj, "Segment")
+            group_arcs = core.group_membership(obj, "Arc")
+            group_circles = core.group_membership(obj, "Circle")
+            group_helices = core.group_membership(obj, "Helix")
+            group_bsplines = core.group_membership(obj, "BSpline")
+            group_ellipses = core.group_membership(obj, "Ellipse")
+        else:
+            group_points = groups["Point"]
+            group_segments = groups["Segment"]
+            group_arcs = groups["Arc"]
+            group_circles = groups["Circle"]
+            group_helices = groups["Helix"]
+            group_bsplines = groups["BSpline"]
+            group_ellipses = groups["Ellipse"]
         try:
             self.nodes.update(
                 points=scene_points,
                 trailing=trailing,
-                segments=solver.segments_of(obj.Segments),
-                arcs=core.arcs(obj),
-                construction_points=core.construction(obj, "Point"),
-                construction_segments=core.construction(obj, "Segment"),
-                construction_arcs=core.construction(obj, "Arc"),
+                selection_box=selection_box,
+                segments=segments,
+                arcs=arcs,
+                construction_points=construction_points,
+                construction_segments=construction_segments,
+                construction_arcs=construction_arcs,
                 circles=circles,
                 selected_circles=selected_circles,
                 construction_circles=circle_flags,
+                helices=helices,
+                selected_helices=selected_helices,
+                construction_helices=helix_flags,
+                bsplines=bspline_curves,
+                selected_bsplines=selected_bsplines,
+                construction_bsplines=bspline_flags,
+                ellipses=ellipse_curves,
+                selected_ellipses=selected_ellipses,
+                construction_ellipses=ellipse_flags,
+                group_points=group_points,
+                group_segments=group_segments,
+                group_arcs=group_arcs,
+                group_circles=group_circles,
+                group_helices=group_helices,
+                group_bsplines=group_bsplines,
+                group_ellipses=group_ellipses,
+                preview_helix=self.preview_helix,
+                preview_silhouette=self.preview_silhouette,
                 point_count=len(obj.Points),
                 plane_origin=tuple(obj.PlaneOrigin),
                 plane_normal=tuple(obj.PlaneNormal),
@@ -1369,7 +1994,12 @@ class ViewProviderSketch:
                 editing=self.editing,
                 axis_reach=axis_reach,
                 axis_view=axis_view,
-                fully_constrained=bool(getattr(obj, "FullyConstrained", False)),
+                fixed_points=fixed_points,
+                fixed_segments=fixed_segments,
+                fixed_arcs=fixed_arcs,
+                fixed_circles=fixed_circles,
+                fixed_bsplines=fixed_bsplines,
+                fixed_ellipses=fixed_ellipses,
                 plane_distances=marks,
                 sketch_plane_distances=sketch_marks,
                 distances=distances,
